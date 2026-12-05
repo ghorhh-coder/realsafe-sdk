@@ -46,6 +46,7 @@
   "author": "ghorhh-coder <ghorhh473@gmail.com>",
   "license": "Apache-2.0",
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "typescript": "^5.7.3"
   },
   "engines": {
