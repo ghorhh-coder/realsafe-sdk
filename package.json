@@ -1,0 +1,54 @@
+{
+  "name": "@realsafe/sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript WebRTC mesh & W3C WebCrypto (ECDH P-256 + AES-256-GCM) E2EE SDK for P2P chat, chunked file transfer, and HD media with zero origin storage.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node tests/security-verification.mjs",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ghorhh-coder/realsafe-sdk.git"
+  },
+  "homepage": "https://realsafe-web.vercel.app",
+  "bugs": {
+    "url": "https://github.com/ghorhh-coder/realsafe-sdk/issues"
+  },
+  "keywords": [
+    "webrtc",
+    "p2p",
+    "e2ee",
+    "webcrypto",
+    "ecdh",
+    "aes-gcm",
+    "realsafe",
+    "realtime",
+    "datachannel",
+    "privacy"
+  ],
+  "author": "ghorhh-coder <ghorhh473@gmail.com>",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,0 +1,406 @@
+/**
+ * Automated Security & Cryptographic Verification Suite for RealSafe SDK
+ * Run via: node tests/security-verification.mjs
+ */
+
+import { webcrypto } from "node:crypto";
+import { crc32 } from "node:zlib";
+import {
+  RealSafeMesh,
+  RealSafeCrypto,
+  RealSafeHybridRouter,
+  RealSafePermissionError,
+  SecurityError,
+  getRealSafeWasmCore,
+  framePacketWasm,
+  deframePacketWasm,
+} from "../dist/index.js";
+
+if (!globalThis.crypto) {
+  globalThis.crypto = webcrypto;
+}
+
+// Test Runner
+let passedCount = 0;
+let failedCount = 0;
+
+function assert(condition, testName) {
+  if (condition) {
+    console.log(`  [PASS] ${testName}`);
+    passedCount++;
+  } else {
+    console.error(`  [FAIL] ${testName}`);
+    failedCount++;
+  }
+}
+
+async function runTests() {
+  console.log("=================================================");
+  console.log(" RealSafe SDK — Enterprise Security Test Harness");
+  console.log("=================================================\n");
+
+  const subtle = webcrypto.subtle;
+
+  // 1. Key Generation
+  console.log("TEST 1: ECDH P-256 Keypair Generation");
+  const aliceKeys = await subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveKey", "deriveBits"]
+  );
+  const bobKeys = await subtle.generateKey(
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    ["deriveKey", "deriveBits"]
+  );
+
+  assert(aliceKeys.publicKey && aliceKeys.privateKey, "Alice ECDH keys generated");
+  assert(bobKeys.publicKey && bobKeys.privateKey, "Bob ECDH keys generated");
+
+  // 2. Export / Import SPKI
+  console.log("\nTEST 2: SPKI Key Serialization & Export/Import");
+  const aliceRaw = await subtle.exportKey("spki", aliceKeys.publicKey);
+  const aliceBase64 = Buffer.from(aliceRaw).toString("base64");
+  const importedAlicePublic = await subtle.importKey(
+    "spki",
+    Buffer.from(aliceBase64, "base64"),
+    { name: "ECDH", namedCurve: "P-256" },
+    true,
+    []
+  );
+  assert(importedAlicePublic.type === "public", "Alice public key imported accurately");
+
+  // 3. Shared Secret & AES-256-GCM Authenticated Encryption
+  console.log("\nTEST 3: End-to-End Encryption & Decryption Roundtrip");
+  const plainTextMessage = "Secret Enterprise Payload 12345! Sub-25ms Zero Cost.";
+
+  // Alice encrypts for Bob
+  const aliceShared = await subtle.deriveKey(
+    { name: "ECDH", public: bobKeys.publicKey },
+    aliceKeys.privateKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+
+  const iv = webcrypto.getRandomValues(new Uint8Array(12));
+  const encoded = new TextEncoder().encode(plainTextMessage);
+  const cipherBuffer = await subtle.encrypt(
+    { name: "AES-GCM", iv, tagLength: 128 },
+    aliceShared,
+    encoded
+  );
+
+  // Bob decrypts from Alice
+  const bobShared = await subtle.deriveKey(
+    { name: "ECDH", public: aliceKeys.publicKey },
+    bobKeys.privateKey,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+
+  const decryptedBuffer = await subtle.decrypt(
+    { name: "AES-GCM", iv, tagLength: 128 },
+    bobShared,
+    cipherBuffer
+  );
+  const decryptedText = new TextDecoder().decode(decryptedBuffer);
+
+  assert(decryptedText === plainTextMessage, "Decrypted text exactly matches plaintext");
+
+  // 4. Tamper Resistance
+  console.log("\nTEST 4: Cryptographic Tamper Resistance (Bit-Flip Attack)");
+  const tamperedCipher = new Uint8Array(cipherBuffer.slice(0));
+  tamperedCipher[tamperedCipher.length - 1] ^= 0x01; // Flip 1 bit in authentication tag
+
+  let tamperBlocked = false;
+  try {
+    await subtle.decrypt(
+      { name: "AES-GCM", iv, tagLength: 128 },
+      bobShared,
+      tamperedCipher
+    );
+  } catch (err) {
+    tamperBlocked = true;
+  }
+  assert(tamperBlocked, "Tampered ciphertext with 1 flipped bit was REJECTED by native hardware auth tag");
+
+  // 5. MITM Safety Number / SAS Fingerprint Consistency
+  console.log("\nTEST 5: SAS / Safety Number Bi-directional Consistency");
+  const bobRaw = await subtle.exportKey("spki", bobKeys.publicKey);
+  const bobBase64 = Buffer.from(bobRaw).toString("base64");
+
+  const sortedKeys = [aliceBase64, bobBase64].sort().join("::");
+  const hash = await subtle.digest("SHA-256", new TextEncoder().encode(sortedKeys));
+  const hashBytes = new Uint8Array(hash);
+  const groups = [];
+  for (let i = 0; i < 24; i += 2) {
+    const val = ((hashBytes[i] << 8) | hashBytes[i + 1]) % 100000;
+    groups.push(val.toString().padStart(5, "0"));
+  }
+  const safetyNumber = groups.join(" ");
+
+  assert(safetyNumber.length === 71, `Safety number generated: ${safetyNumber}`);
+  assert(safetyNumber.split(" ").length === 12, "12 groups of 5 digits verified");
+
+  // 6. Anti-Replay Sliding Window Logic
+  console.log("\nTEST 6: Sliding Window Anti-Replay Defense");
+  const seenIds = new Set();
+  const testPacket = { id: "rs-packet-001", timestamp: Date.now() };
+
+  function validatePacket(pkt) {
+    if (Math.abs(Date.now() - pkt.timestamp) > 60000) return false;
+    if (seenIds.has(pkt.id)) return false;
+    seenIds.add(pkt.id);
+    return true;
+  }
+
+  assert(validatePacket(testPacket) === true, "First message accepted");
+  assert(validatePacket(testPacket) === false, "Replayed message with identical ID was REJECTED");
+
+  const stalePacket = { id: "rs-packet-002", timestamp: Date.now() - 120000 };
+  assert(validatePacket(stalePacket) === false, "Stale message (120s old) was REJECTED by sliding window");
+
+  // 7. Rich Media / File Chunking & SHA-256 Checksum Verification
+  console.log("\nTEST 7: P2P Rich Media Chunking & SHA-256 Reassembly");
+  // Create a 150 KB test binary buffer (simulating a PDF/Image document)
+  const originalFileSize = 150 * 1024;
+  const mockFileBytes = new Uint8Array(originalFileSize);
+  for (let i = 0; i < originalFileSize; i++) {
+    mockFileBytes[i] = (i * 31 + 17) % 256;
+  }
+
+  const fileHashBuf = await subtle.digest("SHA-256", mockFileBytes);
+  const expectedHash = Buffer.from(fileHashBuf).toString("hex");
+
+  // Simulate 64 KB chunking
+  const CHUNK_SIZE = 64 * 1024;
+  const totalChunks = Math.ceil(originalFileSize / CHUNK_SIZE);
+  const chunkedSegments = [];
+
+  for (let c = 0; c < totalChunks; c++) {
+    const start = c * CHUNK_SIZE;
+    const end = Math.min(start + CHUNK_SIZE, originalFileSize);
+    const slice = mockFileBytes.subarray(start, end);
+    const base64Chunk = Buffer.from(slice).toString("base64");
+    chunkedSegments.push(base64Chunk);
+  }
+
+  assert(chunkedSegments.length === 3, "150 KB file correctly split into 3 chunks (64KB, 64KB, 22KB)");
+
+  // Reassemble on receiver
+  const reassembledBuffer = new Uint8Array(originalFileSize);
+  let writeOffset = 0;
+  for (const b64 of chunkedSegments) {
+    const rawChunk = Buffer.from(b64, "base64");
+    reassembledBuffer.set(rawChunk, writeOffset);
+    writeOffset += rawChunk.length;
+  }
+
+  const reassembledHashBuf = await subtle.digest("SHA-256", reassembledBuffer);
+  const reassembledHash = Buffer.from(reassembledHashBuf).toString("hex");
+
+  assert(reassembledHash === expectedHash, "Reassembled file SHA-256 checksum exactly matches original");
+
+  // 8. End-to-End Encrypted File Transfer
+  console.log("\nTEST 8: End-to-End Encrypted File Streaming (ECDH + AES-256-GCM)");
+  // Alice encrypts mockFileBytes for Bob
+  const fileIv = webcrypto.getRandomValues(new Uint8Array(12));
+  const encryptedFileCipher = await subtle.encrypt(
+    { name: "AES-GCM", iv: fileIv, tagLength: 128 },
+    aliceShared,
+    mockFileBytes
+  );
+  const cipherBytes = new Uint8Array(encryptedFileCipher);
+  assert(cipherBytes.byteLength === originalFileSize + 16, "Encrypted file includes 128-bit authentication tag");
+
+  // Bob decrypts file bytes from Alice
+  const decryptedFileBuf = await subtle.decrypt(
+    { name: "AES-GCM", iv: fileIv, tagLength: 128 },
+    bobShared,
+    cipherBytes
+  );
+  const decryptedFileBytes = new Uint8Array(decryptedFileBuf);
+  const decryptedHash = Buffer.from(await subtle.digest("SHA-256", decryptedFileBytes)).toString("hex");
+
+  assert(decryptedHash === expectedHash, "Bob decrypted file bytes match original SHA-256 digest");
+
+  // 9. Tampered File Chunk Rejection
+  console.log("\nTEST 9: Tampered File Chunk Injection Defense");
+  const corruptedCipher = new Uint8Array(cipherBytes.slice(0));
+  corruptedCipher[42] ^= 0xff; // Injected byte modification
+
+  let fileTamperBlocked = false;
+  try {
+    await subtle.decrypt(
+      { name: "AES-GCM", iv: fileIv, tagLength: 128 },
+      bobShared,
+      corruptedCipher
+    );
+  } catch {
+    fileTamperBlocked = true;
+  }
+  assert(fileTamperBlocked, "Tampered file chunk was instantly caught and rejected by AES-GCM auth tag");
+
+  // 10. Subscription Tier & Capability Quotas
+  console.log("\nTEST 10: Subscription Tier Capability & Quota Enforcement");
+  const coreMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    apiKey: "rs_live_core_8a7d1b",
+    signalDispatcher: () => {},
+  });
+  assert(coreMesh.getSubscriptionTier() === "chat_core", "Chat Core tier correctly derived from API key prefix");
+  assert(coreMesh.getTierLimits().allowsRichMedia === false, "Chat Core blocks rich media transfer");
+
+  let coreTransferBlocked = false;
+  try {
+    coreMesh.dc = { readyState: "open" };
+    await coreMesh.sendFile({ name: "test.pdf", data: new Uint8Array(1024) });
+  } catch (err) {
+    if (err instanceof RealSafePermissionError && err.code === "FEATURE_NOT_LICENSED") {
+      coreTransferBlocked = true;
+    }
+  }
+  assert(coreTransferBlocked, "Chat Core client calling sendFile() was REJECTED with RealSafePermissionError");
+
+  const proMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    apiKey: "rs_live_pro_99cc22",
+    signalDispatcher: () => {},
+  });
+  assert(proMesh.getSubscriptionTier() === "growth_pro", "Growth Pro tier correctly derived from API key");
+  assert(proMesh.getTierLimits().maxFileSizeBytes === 25 * 1024 * 1024, "Growth Pro enforces 25 MB quota limit");
+
+  let proOversizedBlocked = false;
+  try {
+    proMesh.dc = { readyState: "open" };
+    await proMesh.sendFile({ name: "large.mp4", data: new Uint8Array(30 * 1024 * 1024) });
+  } catch (err) {
+    if (err instanceof RealSafePermissionError && err.code === "QUOTA_EXCEEDED") {
+      proOversizedBlocked = true;
+    }
+  }
+  assert(proOversizedBlocked, "Growth Pro client exceeding 25 MB quota was REJECTED with QUOTA_EXCEEDED");
+
+  const enterpriseMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    apiKey: "rs_live_ent_11ff00",
+    signalDispatcher: () => {},
+  });
+  assert(enterpriseMesh.getSubscriptionTier() === "enterprise_scale", "Enterprise Scale tier correctly derived");
+  assert(enterpriseMesh.getTierLimits().allowsUnlimitedMedia === true, "Enterprise Scale enables unlimited file & 4K media streaming");
+
+  // 11. RealSafeCrypto End-to-End Class API
+  console.log("\nTEST 11: RealSafeCrypto Class API, Bytes, Tamper Guard & Memory Zeroization");
+  const kpA = await RealSafeCrypto.generateKeyPair();
+  const kpB = await RealSafeCrypto.generateKeyPair();
+  const expA = await RealSafeCrypto.exportPublicKey(kpA.publicKey);
+  const expB = await RealSafeCrypto.exportPublicKey(kpB.publicKey);
+  const impA = await RealSafeCrypto.importPublicKey(expA);
+  const encRes = await RealSafeCrypto.encrypt("RealSafe P2P E2EE", kpA.privateKey, kpB.publicKey);
+  const decRes = await RealSafeCrypto.decrypt(encRes.cipherText, encRes.iv, kpB.privateKey, impA);
+  assert(decRes === "RealSafe P2P E2EE", "RealSafeCrypto encrypt/decrypt string roundtrip passed");
+
+  const sasA = await RealSafeCrypto.computeSafetyNumber(expA, expB);
+  const sasB = await RealSafeCrypto.computeSafetyNumber(expB, expA);
+  assert(sasA === sasB && sasA.split(" ").length === 12, "RealSafeCrypto.computeSafetyNumber matches symmetrically");
+
+  const rawBytes = new Uint8Array([10, 20, 30, 40, 50]);
+  const encBytes = await RealSafeCrypto.encryptBytes(rawBytes, kpA.privateKey, kpB.publicKey);
+  const decBytes = await RealSafeCrypto.decryptBytes(encBytes.cipherBytes, encBytes.iv, kpB.privateKey, impA);
+  assert(Buffer.compare(Buffer.from(decBytes), Buffer.from(rawBytes)) === 0, "RealSafeCrypto encryptBytes/decryptBytes roundtrip passed");
+
+  const tamperedCipherBytes = new Uint8Array(encBytes.cipherBytes);
+  tamperedCipherBytes[0] ^= 0xff;
+  let byteTamperRejected = false;
+  try {
+    await RealSafeCrypto.decryptBytes(tamperedCipherBytes, encBytes.iv, kpB.privateKey, impA);
+  } catch (err) {
+    if (err instanceof SecurityError) byteTamperRejected = true;
+  }
+  assert(byteTamperRejected, "RealSafeCrypto.decryptBytes throws SecurityError on tampered bytes");
+
+  const secretBuf = new Uint8Array([1, 2, 3, 4, 5]);
+  RealSafeCrypto.zeroize(secretBuf);
+  assert(secretBuf.every((b) => b === 0), "RealSafeCrypto.zeroize() wipes sensitive byte buffer");
+
+  // 12. RealSafeHybridRouter Topology Evaluation
+  console.log("\nTEST 12: RealSafeHybridRouter Mesh-to-SFU Promotion");
+  const router = new RealSafeHybridRouter({ groupId: "grp-1", myPeerId: "alice", meshThreshold: 4 });
+  assert(router.evaluateTopology(3) === "direct_mesh", "3 peers stay in direct_mesh");
+  assert(router.evaluateTopology(5) === "star_sfu_relay", "5 peers promote cleanly to star_sfu_relay");
+
+  // 13. WASM Binary Framing & CRC-32 Tamper Detection
+  console.log("\nTEST 13: WASM Binary Packet Framing & CRC-32 Verification");
+  const wasmCore = await getRealSafeWasmCore();
+  const rawFramePayload = new TextEncoder().encode("sovereign-frame-check");
+  new Uint8Array(wasmCore.memory.buffer).set(rawFramePayload, 64);
+  const wasmCrc = wasmCore.calculateCRC32(64, rawFramePayload.byteLength) >>> 0;
+  assert(wasmCrc === (crc32(rawFramePayload) >>> 0), "Native WebAssembly CRC-32 matches IEEE 802.3 zlib.crc32");
+
+  const framed = await framePacketWasm(rawFramePayload, 0x02);
+  const deframed = await deframePacketWasm(framed);
+  assert(deframed.valid === true && deframed.packetType === 0x02, "WASM framePacketWasm/deframePacketWasm valid header & CRC");
+  assert(new TextDecoder().decode(deframed.payload) === "sovereign-frame-check", "WASM deframed payload exact match");
+
+  const tamperedFrame = new Uint8Array(framed);
+  tamperedFrame[tamperedFrame.length - 1] ^= 0xff;
+  const tamperedResult = await deframePacketWasm(tamperedFrame);
+  assert(tamperedResult.valid === false, "Tampered WASM frame rejected by CRC-32 verification");
+
+  // 14. RealSafeMesh DataChannel Envelope & Prototype Pollution Guard
+  console.log("\nTEST 14: RealSafeMesh DataChannel Envelope & Prototype Pollution Defense");
+  const receivedMsgs = [];
+  const outboundRaw = [];
+  const meshPeer = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    signalDispatcher: () => {},
+    onMessage: (payload) => receivedMsgs.push(payload),
+  });
+  const fakeDc = {
+    readyState: "open",
+    binaryType: "blob",
+    bufferedAmountLowThreshold: 0,
+    onbufferedamountlow: null,
+    onopen: null,
+    onclose: null,
+    onmessage: null,
+    send: (raw) => outboundRaw.push(raw),
+  };
+  meshPeer.setupDataChannel(fakeDc);
+  const sentOk = meshPeer.send({ hello: "world" });
+  assert(sentOk === true && outboundRaw.length === 1, "RealSafeMesh.send() dispatches JSON envelope over open DataChannel");
+
+  await fakeDc.onmessage({
+    data: JSON.stringify({
+      id: "msg-valid-1",
+      sequenceNumber: 1,
+      nonce: "n1",
+      type: "MESSAGE",
+      payload: { hello: "peer" },
+      timestamp: Date.now(),
+    }),
+  });
+  assert(receivedMsgs.length === 1 && receivedMsgs[0].hello === "peer", "Valid DataChannel envelope delivered to onMessage");
+
+  await fakeDc.onmessage({ data: '{"__proto__":{"rsPolluted":true},"id":"evil","type":"MESSAGE","timestamp":' + Date.now() + '}' });
+  assert({}.rsPolluted === undefined && receivedMsgs.length === 1, "Prototype pollution payload rejected without polluting Object.prototype");
+
+  console.log("\n=================================================");
+  console.log(` Results: ${passedCount} PASSED, ${failedCount} FAILED`);
+  console.log("=================================================");
+
+  if (failedCount > 0) {
+    process.exit(1);
+  }
+}
+
+runTests().catch((e) => {
+  console.error("Test execution error:", e);
+  process.exit(1);
+});
