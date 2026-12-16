@@ -391,6 +391,21 @@ async function runTests() {
   await fakeDc.onmessage({ data: '{"__proto__":{"rsPolluted":true},"id":"evil","type":"MESSAGE","timestamp":' + Date.now() + '}' });
   assert({}.rsPolluted === undefined && receivedMsgs.length === 1, "Prototype pollution payload rejected without polluting Object.prototype");
 
+  // 15. Unique 96-bit IV / Nonce Generation (Zero Nonce Reuse)
+  console.log("\nTEST 15: Unique 96-bit IV / Nonce Generation Across Consecutive Encryptions");
+  const seenTextIvs = new Set();
+  const seenByteIvs = new Set();
+  for (let i = 0; i < 50; i++) {
+    const tEnc = await RealSafeCrypto.encrypt(`msg-${i}`, kpA.privateKey, kpB.publicKey);
+    const bEnc = await RealSafeCrypto.encryptBytes(new Uint8Array([i]), kpA.privateKey, kpB.publicKey);
+    const tIvBytes = Buffer.from(tEnc.iv, "base64");
+    const bIvBytes = Buffer.from(bEnc.iv, "base64");
+    if (tIvBytes.length === 12) seenTextIvs.add(tEnc.iv);
+    if (bIvBytes.length === 12) seenByteIvs.add(bEnc.iv);
+  }
+  assert(seenTextIvs.size === 50, "50 consecutive encrypt() calls generated 50 unique 96-bit (12-byte) IVs");
+  assert(seenByteIvs.size === 50, "50 consecutive encryptBytes() calls generated 50 unique 96-bit (12-byte) IVs");
+
   console.log("\n=================================================");
   console.log(` Results: ${passedCount} PASSED, ${failedCount} FAILED`);
   console.log("=================================================");

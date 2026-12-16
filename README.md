@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/@realsafe/sdk"><img src="https://img.shields.io/npm/v/%40realsafe%2Fsdk?color=cb3837&label=npm" alt="npm version" /></a>
   <a href="https://github.com/ghorhh-coder/realsafe-sdk/actions/workflows/ci.yml"><img src="https://github.com/ghorhh-coder/realsafe-sdk/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2563eb.svg" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/dependencies-0-16a34a.svg" alt="Zero Dependencies" />
@@ -54,6 +55,12 @@ flowchart LR
 | **Binary Framing** | Embedded WebAssembly CRC-32 (`wasmCore`) + JS fallback | Fast IEEE 802.3 CRC-32 frame validation inside linear WASM memory |
 
 ---
+
+## Installation
+
+```bash
+npm install @realsafe/sdk
+```
 
 ## Quick Start
 
@@ -131,6 +138,17 @@ npm test
 ---
 
 ## Security & Contributing
+
+### Security Model & Current Limitations
+
+**What `@realsafe/sdk` protects against:**
+- **Relay / Server Eavesdropping:** Messages and P2P files are encrypted client-side with `ECDH P-256` + `AES-256-GCM` (`128-bit` auth tag) on top of WebRTC `DTLS-SRTP`.
+- **Tampering & Replay:** Bit-flip modifications fail AES-GCM tag / WASM CRC-32 / SHA-256 verification; duplicate or stale envelopes are dropped by sliding-window sequence checks; `__proto__` / `constructor` keys are rejected during JSON parsing.
+
+**Current honest limitations:**
+- **Independent Audit:** Not yet audited by an external third-party cryptography firm.
+- **Key Exchange Trust:** Initial `ECDH` public key exchange relies on your signaling channel unless both peers verify their 60-digit Safety Number (`RealSafeCrypto.computeSafetyNumber`) out-of-band to rule out signaling-layer MITM.
+- **Public STUN/TURN Metadata:** Default public STUN/OpenRelay ICE servers in `DEFAULT_ICE_SERVERS` expose connection IP/timing metadata to those relay operators unless overridden via `config.iceServers`.
 
 - Security design and vulnerability disclosure: [SECURITY.md](./SECURITY.md)
 - Contribution guidelines: [CONTRIBUTING.md](./CONTRIBUTING.md)
