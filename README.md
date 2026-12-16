@@ -49,7 +49,7 @@ flowchart LR
 | **Payload Encryption** | `AES-256-GCM` + 96-bit random IV + 128-bit tag | Authenticated encryption for chat payloads and binary files |
 | **MITM Verification** | SHA-256 60-digit Safety Number (`computeSafetyNumber`) | Out-of-band fingerprint verification across sorted public keys |
 | **File Streaming** | `32 KB` SCTP chunks + `128 KB` `bufferedAmountLowThreshold` | Prevents DataChannel buffer overflow; verifies `SHA-256` end-to-end |
-| **Negotiation** | Deterministic `isPolite = peerId < targetPeerId` + queued ICE | Eliminates simultaneous-offer SDP glare races |
+| **Negotiation** | Deterministic `isPolite = !(peerId < targetPeerId)` + queued ICE | Eliminates simultaneous-offer SDP glare races |
 | **Media Scaling** | `RealSafeHybridRouter` (3-layer spatial simulcast + VAD culling) | Direct P2P mesh for 2–4 peers; seamless promotion to SFU at 5+ peers |
 | **Hardening** | Sliding-window anti-replay + `__proto__`/`constructor` JSON guard | Drops stale/replayed envelopes and blocks prototype pollution |
 | **Binary Framing** | Embedded WebAssembly CRC-32 (`wasmCore`) + JS fallback | Fast IEEE 802.3 CRC-32 frame validation inside linear WASM memory |
@@ -108,7 +108,7 @@ mesh.send({ text: "Hello over direct P2P WebRTC!" });
 
 ## Public API Surface
 
-- **`RealSafeMesh`** — Peer connection lifecycle, `handleSignal`, `send`, `sendFile`, `addStream`, `removeStream`, `addTrack`, `replaceVideoTrack`, `startNegotiation`, `isDataChannelOpen`, `disconnect`.
+- **`RealSafeMesh`** — Peer connection lifecycle, `handleIncomingSignal`, `send`, `sendFile`, `addStream`, `removeStream`, `addTrack`, `replaceVideoTrack`, `startNegotiation`, `isDataChannelOpen`, `disconnect`.
 - **`RealSafeCrypto`** — `generateKeyPair`, `exportPublicKey`, `importPublicKey`, `computeSafetyNumber`, `encrypt`, `decrypt`, `encryptBytes`, `decryptBytes`, `zeroize`.
 - **`RealSafeHybridRouter`** — `evaluateTopology`, `setLocalMedia`, `startAudioVadLoop`, `registerParticipant`, `getMode`, `getDominantSpeaker`.
 - **`wasmCore`** — `getRealSafeWasmCore`, `framePacketWasm`, `deframePacketWasm`.

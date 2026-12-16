@@ -406,6 +406,75 @@ async function runTests() {
   assert(seenTextIvs.size === 50, "50 consecutive encrypt() calls generated 50 unique 96-bit (12-byte) IVs");
   assert(seenByteIvs.size === 50, "50 consecutive encryptBytes() calls generated 50 unique 96-bit (12-byte) IVs");
 
+  // 16. WebRTC RFC 8829 Glare Resolution (Polite/Impolite) & Early ICE Queueing
+  console.log("\nTEST 16: WebRTC SDP Glare Resolution & Early ICE Candidate Queueing");
+  const prevSdp = globalThis.RTCSessionDescription;
+  const prevIce = globalThis.RTCIceCandidate;
+  globalThis.RTCSessionDescription = class { constructor(d) { Object.assign(this, d); } };
+  globalThis.RTCIceCandidate = class { constructor(c) { Object.assign(this, c); } };
+
+  try {
+    const politeSignals = [];
+    const politeMesh = new RealSafeMesh({
+      peerId: "bob",
+      targetPeerId: "alice",
+      signalDispatcher: (_to, type, payload) => politeSignals.push({ type, payload }),
+    });
+    const politeOps = [];
+    const politeAddedCandidates = [];
+    politeMesh.isNegotiating = true;
+    politeMesh.pc = {
+      signalingState: "have-local-offer",
+      localDescription: null,
+      remoteDescription: null,
+      setLocalDescription: async (desc) => {
+        politeOps.push(desc.type);
+        politeMesh.pc.localDescription = desc;
+        if (desc.type === "rollback") politeMesh.pc.signalingState = "stable";
+      },
+      setRemoteDescription: async (desc) => {
+        politeOps.push("remote:" + desc.type);
+        politeMesh.pc.remoteDescription = desc;
+      },
+      createAnswer: async () => ({ type: "answer", sdp: "v=0-answer" }),
+      addIceCandidate: async (c) => politeAddedCandidates.push(c),
+    };
+
+    // Early candidate arrives before remoteDescription is set -> must be queued, not dropped
+    await politeMesh.handleIncomingSignal("candidate", { candidate: "candidate:1 1 udp 2122260223 192.0.2.1 54400 typ host", sdpMid: "0" });
+    assert(politeAddedCandidates.length === 0 && politeMesh.pendingCandidates.length === 1, "Early ICE candidate queued before remoteDescription");
+
+    // Colliding offer arrives -> polite peer rolls back, accepts offer, flushes ICE, sends answer
+    await politeMesh.handleIncomingSignal("offer", { type: "offer", sdp: "v=0-offer" });
+    assert(politeOps.includes("rollback") && politeOps.includes("remote:offer"), "Polite peer executes rollback on SDP glare collision");
+    assert(politeAddedCandidates.length === 1 && politeMesh.pendingCandidates.length === 0, "Queued early ICE candidate flushed after remoteDescription");
+    assert(politeSignals.some((s) => s.type === "answer"), "Polite peer dispatches SDP answer after resolving glare");
+
+    // Impolite peer drops colliding offer cleanly
+    const impoliteSignals = [];
+    const impoliteMesh = new RealSafeMesh({
+      peerId: "alice",
+      targetPeerId: "bob",
+      signalDispatcher: (_to, type, payload) => impoliteSignals.push({ type, payload }),
+    });
+    let impoliteMutated = false;
+    impoliteMesh.isNegotiating = true;
+    impoliteMesh.pc = {
+      signalingState: "have-local-offer",
+      localDescription: { type: "offer", sdp: "v=0-bob" },
+      remoteDescription: null,
+      setLocalDescription: async () => { impoliteMutated = true; },
+      setRemoteDescription: async () => { impoliteMutated = true; },
+      createAnswer: async () => ({ type: "answer", sdp: "v=0-unused" }),
+      addIceCandidate: async () => {},
+    };
+    await impoliteMesh.handleIncomingSignal("offer", { type: "offer", sdp: "v=0-alice" });
+    assert(impoliteMutated === false && impoliteSignals.length === 0, "Impolite peer drops colliding offer without mutating state");
+  } finally {
+    globalThis.RTCSessionDescription = prevSdp;
+    globalThis.RTCIceCandidate = prevIce;
+  }
+
   console.log("\n=================================================");
   console.log(` Results: ${passedCount} PASSED, ${failedCount} FAILED`);
   console.log("=================================================");
