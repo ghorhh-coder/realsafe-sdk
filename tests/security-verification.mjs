@@ -3,10 +3,14 @@
  * Run via: node tests/security-verification.mjs
  */
 
+import http from "node:http";
 import { webcrypto } from "node:crypto";
 import { crc32 } from "node:zlib";
 import {
+  RealSafe,
   RealSafeMesh,
+  RealSafeCloudSignal,
+  RealSafeCloudError,
   RealSafeCrypto,
   RealSafeHybridRouter,
   RealSafePermissionError,
@@ -473,6 +477,90 @@ async function runTests() {
   } finally {
     globalThis.RTCSessionDescription = prevSdp;
     globalThis.RTCIceCandidate = prevIce;
+  }
+
+  // 17. RealSafe Cloud Signaling (Plug-and-Play API Key + Real node:http Roundtrip)
+  console.log("\nTEST 17: RealSafe Cloud Signaling & Plug-and-Play Client");
+  let threwMissingConfig = false;
+  try {
+    new RealSafeMesh({ peerId: "alice", targetPeerId: "bob" });
+  } catch {
+    threwMissingConfig = true;
+  }
+  assert(threwMissingConfig, "RealSafeMesh rejects missing signalDispatcher when apiKey/room are omitted");
+
+  const storedSignals = [];
+  let lastApiKeyHeader = "";
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    lastApiKeyHeader = String(req.headers["x-api-key"] || "");
+    if (lastApiKeyHeader === "rs_live_invalid") {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Invalid API key", code: "INVALID_API_KEY" }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/signal") {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const parsed = JSON.parse(body);
+        const env = { id: `sig-${storedSignals.length + 1}`, ...parsed, timestamp: Date.now() };
+        storedSignals.push(env);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, signalId: env.id }));
+      });
+      return;
+    }
+    if (req.method === "GET" && url.pathname === "/api/signal") {
+      const room = url.searchParams.get("room");
+      const deviceId = url.searchParams.get("deviceId");
+      const matching = storedSignals.filter((s) => s.room === room && s.fromId !== deviceId);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, signals: matching, peers: ["alice"], serverTime: Date.now() }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const rsClient = new RealSafe({ apiKey: "rs_live_test_123", endpoint: baseUrl });
+    const plugMesh = rsClient.mesh({ room: "alpha-room", peerId: "alice", targetPeerId: "bob" });
+    assert(plugMesh instanceof RealSafeMesh, "RealSafe.mesh() constructs plug-and-play RealSafeMesh");
+
+    const aliceCloud = new RealSafeCloudSignal({ apiKey: "rs_live_test_123", room: "alpha-room", peerId: "alice", endpoint: baseUrl });
+    const bobSignals = [];
+    const bobCloud = new RealSafeCloudSignal({
+      apiKey: "rs_live_test_123",
+      room: "alpha-room",
+      peerId: "bob",
+      endpoint: baseUrl,
+      onSignal: (sig) => { bobSignals.push(sig); },
+    });
+
+    const sentRes = await aliceCloud.send("bob", "offer", { sdp: "v=0-cloud" });
+    assert(sentRes.ok === true && lastApiKeyHeader === "rs_live_test_123", "Cloud send() dispatches POST /api/signal with x-api-key header");
+
+    const firstPoll = await bobCloud.pollOnce();
+    const secondPoll = await bobCloud.pollOnce();
+    bobCloud.stop();
+    assert(firstPoll.length === 1 && bobSignals[0].payload.sdp === "v=0-cloud", "Cloud pollOnce() delivers peer signal over HTTP");
+    assert(secondPoll.length === 0 && bobSignals.length === 1, "Cloud pollOnce() deduplicates already-seen signal IDs");
+
+    let caughtInvalidKey = false;
+    const badCloud = new RealSafeCloudSignal({ apiKey: "rs_live_invalid", room: "alpha-room", peerId: "alice", endpoint: baseUrl });
+    try {
+      await badCloud.send("bob", "offer", {});
+    } catch (err) {
+      caughtInvalidKey = err instanceof RealSafeCloudError && err.status === 403;
+    }
+    assert(caughtInvalidKey, "Cloud send() throws RealSafeCloudError(403) on invalid API key");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 
   console.log("\n=================================================");

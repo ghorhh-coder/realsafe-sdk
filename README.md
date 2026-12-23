@@ -62,41 +62,31 @@ flowchart LR
 npm install @realsafe/sdk
 ```
 
-## Quick Start
+## Quick Start (Plug-and-Play with RealSafe Cloud API Key)
+
+Get an API key (`rs_live_...`) from [realsafe-web.vercel.app/#api-terminal](https://realsafe-web.vercel.app/#api-terminal), then connect two peers in 10 lines:
 
 ```typescript
-import { RealSafeMesh, RealSafeCrypto } from "@realsafe/sdk";
+import { RealSafe, RealSafeCrypto } from "@realsafe/sdk";
 
-// 1. Generate local ECDH P-256 keys and import peer SPKI public key
+// 1. Initialize RealSafe Cloud client with your API key
+const realsafe = new RealSafe({ apiKey: "rs_live_chat_core_..." });
+
+// 2. (Optional) Generate client-side ECDH P-256 keys for E2EE
 const myKeys = await RealSafeCrypto.generateKeyPair();
 const peerPublicKey = await RealSafeCrypto.importPublicKey(peerKeyBase64);
 
-// 2. Initialize Peer Mesh with your signaling transport
-const mesh = new RealSafeMesh({
+// 3. Connect directly over RealSafe Cloud signaling — zero backend setup
+const mesh = realsafe.mesh({
+  room: "alpha-room-1",
   peerId: "peer-alice",
   targetPeerId: "peer-bob",
-  encryptionKeys: {
-    privateKey: myKeys.privateKey,
-    peerPublicKey,
-  },
-  signalDispatcher: async (targetId, type, payload) => {
-    await fetch("/api/signal", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ to: targetId, type, payload }),
-    });
-  },
+  encryptionKeys: { privateKey: myKeys.privateKey, peerPublicKey },
   onMessage: (data, meta) => {
     console.log("P2P message:", data, "encrypted:", meta.isEncrypted);
   },
-  onFileReceived: (_blobOrBytes, meta) => {
-    console.log(`Received ${meta.fileName} (${meta.fileSize} bytes, SHA-256: ${meta.checksumSha256})`);
-  },
   onConnectionChange: (state, channelType) => {
     console.log(`Connection: ${state} via ${channelType}`);
-  },
-  onRttUpdate: (rttMs) => {
-    console.log(`RTT: ${rttMs}ms`);
   },
 });
 
@@ -104,10 +94,31 @@ await mesh.connect();
 mesh.send({ text: "Hello over direct P2P WebRTC!" });
 ```
 
+### Option B: Bring Your Own Signaling (`signalDispatcher`)
+
+```typescript
+import { RealSafeMesh } from "@realsafe/sdk";
+
+const mesh = new RealSafeMesh({
+  peerId: "peer-alice",
+  targetPeerId: "peer-bob",
+  signalDispatcher: async (targetId, type, payload) => {
+    await fetch("/api/your-signal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: targetId, type, payload }),
+    });
+  },
+  onMessage: (data) => console.log("P2P message:", data),
+});
+```
+
 ---
 
 ## Public API Surface
 
+- **`RealSafe`** — Top-level plug-and-play Cloud client (`new RealSafe({ apiKey })` -> `realsafe.mesh({ room, peerId, targetPeerId, ... })`).
+- **`RealSafeCloudSignal`** — Standalone zero-dependency RealSafe Cloud `/api/signal` transport (`send`, `start`, `stop`, `pollOnce`).
 - **`RealSafeMesh`** — Peer connection lifecycle, `handleIncomingSignal`, `send`, `sendFile`, `addStream`, `removeStream`, `addTrack`, `replaceVideoTrack`, `startNegotiation`, `isDataChannelOpen`, `disconnect`.
 - **`RealSafeCrypto`** — `generateKeyPair`, `exportPublicKey`, `importPublicKey`, `computeSafetyNumber`, `encrypt`, `decrypt`, `encryptBytes`, `decryptBytes`, `zeroize`.
 - **`RealSafeHybridRouter`** — `evaluateTopology`, `setLocalMedia`, `startAudioVadLoop`, `registerParticipant`, `getMode`, `getDominantSpeaker`.
@@ -127,7 +138,7 @@ mesh.send({ text: "Hello over direct P2P WebRTC!" });
 
 ## Verification & Local Testing
 
-Run strict TypeScript compilation and the 14-suite cryptographic/protocol verification harness (37 assertions):
+Run strict TypeScript compilation and the 17-suite cryptographic/protocol verification harness (50 assertions):
 
 ```bash
 npm install
