@@ -7,6 +7,8 @@
  * (c) 2026 RealSafe Protocol (Apache-2.0)
  */
 
+import { RealSafeCloudSignal } from "./cloudSignaling.js";
+
 export type ChannelType = "direct" | "relay" | null;
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "failed";
 
@@ -35,6 +37,8 @@ export interface RealSafeConfig {
   peerId: string;
   targetPeerId: string;
   apiKey?: string;
+  room?: string;
+  endpoint?: string;
   tier?: RealSafeTier;
   isInitiator?: boolean;
   iceServers?: RTCIceServer[];
@@ -48,7 +52,9 @@ export interface RealSafeConfig {
   onConnectionChange?: (state: ConnectionState, channelType: ChannelType) => void;
   onRttUpdate?: (rttMs: number) => void;
   onTrack?: (stream: MediaStream, track: MediaStreamTrack) => void;
-  signalDispatcher: (targetPeerId: string, type: string, payload: any) => Promise<void> | void;
+  onPeersChange?: (peers: string[]) => void;
+  onError?: (error: Error) => void;
+  signalDispatcher?: (targetPeerId: string, type: string, payload: any) => Promise<void> | void;
 }
 
 export interface SendFileOptions {
@@ -196,7 +202,10 @@ export class SecurityError extends Error {
  * and Auto-Recovery ICE Restart.
  */
 export class RealSafeMesh {
-  private config: RealSafeConfig;
+  private config: RealSafeConfig & {
+    signalDispatcher: (targetPeerId: string, type: string, payload: any) => Promise<void> | void;
+  };
+  private cloudSignal: RealSafeCloudSignal | null = null;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
   private isPolite: boolean;
@@ -232,7 +241,34 @@ export class RealSafeMesh {
   private localCandidates: any[] = [];
 
   constructor(config: RealSafeConfig) {
-    this.config = config;
+    if (!config.signalDispatcher) {
+      if (!config.apiKey || !config.room) {
+        throw new Error(
+          "RealSafeMesh requires either 'signalDispatcher' or both 'apiKey' and 'room' for RealSafe Cloud signaling."
+        );
+      }
+      const cloud = new RealSafeCloudSignal({
+        apiKey: config.apiKey,
+        room: config.room,
+        peerId: config.peerId,
+        endpoint: config.endpoint,
+        onPeersChange: config.onPeersChange,
+        onError: config.onError,
+      });
+      this.cloudSignal = cloud;
+      this.config = {
+        ...config,
+        signalDispatcher: async (targetPeerId, type, payload) => {
+          await cloud.send(targetPeerId, type, payload);
+        },
+      };
+    } else {
+      this.config = {
+        ...config,
+        signalDispatcher: config.signalDispatcher,
+      };
+    }
+
     const isInitiator =
       config.isInitiator !== undefined
         ? config.isInitiator
@@ -247,6 +283,14 @@ export class RealSafeMesh {
 
     this.isDisposed = false;
     this.setState("connecting", null);
+
+    if (this.cloudSignal) {
+      this.cloudSignal.start((sig) => {
+        if (this.isDisposed) return;
+        if (this.config.targetPeerId && sig.fromId !== this.config.targetPeerId) return;
+        return this.handleIncomingSignal(sig.type, sig.payload);
+      });
+    }
 
     this.pc = new RTCPeerConnection({
       iceServers: this.config.iceServers || DEFAULT_ICE_SERVERS,
@@ -1151,6 +1195,7 @@ export class RealSafeMesh {
   private setState(state: ConnectionState, channelType: ChannelType) {
     this.currentState = state;
     this.currentChannelType = channelType;
+    this.cloudSignal?.setConnected(state === "connected");
     if (this.config.onConnectionChange) {
       this.config.onConnectionChange(state, channelType);
     }
@@ -1158,6 +1203,7 @@ export class RealSafeMesh {
 
   public disconnect(): void {
     this.isDisposed = true;
+    this.cloudSignal?.stop();
     if (this.pingInterval) {
       clearInterval(this.pingInterval);
       this.pingInterval = null;
@@ -1406,5 +1452,34 @@ export class RealSafeCrypto {
 
 
 
+/**
+ * RealSafe — Plug-and-play Cloud Client (OpenAI/Stripe-style ergonomics).
+ * Usage:
+ *   const realsafe = new RealSafe({ apiKey: "rs_live_..." });
+ *   const mesh = realsafe.mesh({ room: "alpha", peerId: "alice", targetPeerId: "bob", onMessage: ... });
+ *   await mesh.connect();
+ */
+export class RealSafe {
+  private readonly apiKey: string;
+  private readonly endpoint?: string;
+
+  constructor(options: { apiKey: string; endpoint?: string }) {
+    if (!options?.apiKey || typeof options.apiKey !== "string") {
+      throw new Error("RealSafe client requires an 'apiKey' (e.g. rs_live_...).");
+    }
+    this.apiKey = options.apiKey.trim();
+    this.endpoint = options.endpoint;
+  }
+
+  public mesh(config: Omit<RealSafeConfig, "apiKey"> & { room: string }): RealSafeMesh {
+    return new RealSafeMesh({
+      endpoint: this.endpoint,
+      ...config,
+      apiKey: this.apiKey,
+    });
+  }
+}
+
+export * from "./cloudSignaling.js";
 export * from "./hybridMediaRouter.js";
 export * from "./wasmCore.js";
