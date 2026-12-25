@@ -7,7 +7,7 @@
  * (c) 2026 RealSafe Protocol (Apache-2.0)
  */
 
-import { RealSafeCloudSignal } from "./cloudSignaling.js";
+import { RealSafeCloudError, RealSafeCloudSignal } from "./cloudSignaling.js";
 
 export type ChannelType = "direct" | "relay" | null;
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "failed";
@@ -33,6 +33,12 @@ export class RealSafePermissionError extends Error {
   }
 }
 
+export interface RealSafeRtcImplementation {
+  RTCPeerConnection: typeof RTCPeerConnection;
+  RTCSessionDescription?: typeof RTCSessionDescription;
+  RTCIceCandidate?: typeof RTCIceCandidate;
+}
+
 export interface RealSafeConfig {
   peerId: string;
   targetPeerId: string;
@@ -42,6 +48,7 @@ export interface RealSafeConfig {
   tier?: RealSafeTier;
   isInitiator?: boolean;
   iceServers?: RTCIceServer[];
+  rtc?: RealSafeRtcImplementation;
   encryptionKeys?: {
     privateKey: CryptoKey;
     peerPublicKey: CryptoKey;
@@ -276,9 +283,43 @@ export class RealSafeMesh {
     this.isPolite = !isInitiator;
   }
 
+  private emitSignal(type: string, payload: any): void {
+    if (this.isDisposed) return;
+    try {
+      const maybePromise = this.config.signalDispatcher(this.config.targetPeerId, type, payload);
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
+        void (maybePromise as Promise<void>).catch((err: unknown) => {
+          // RealSafeCloudSignal.send() already notifies onError for non-OK HTTP responses.
+          if (err instanceof RealSafeCloudError) return;
+          this.config.onError?.(err instanceof Error ? err : new Error(String(err)));
+        });
+      }
+    } catch (err: unknown) {
+      if (err instanceof RealSafeCloudError) return;
+      this.config.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+
+  private getRtcPeerConnection(): typeof RTCPeerConnection | undefined {
+    return this.config.rtc?.RTCPeerConnection ?? (globalThis as any).RTCPeerConnection;
+  }
+
+  private createSessionDescription(init: RTCSessionDescriptionInit): RTCSessionDescriptionInit {
+    const Ctor = this.config.rtc?.RTCSessionDescription ?? (globalThis as any).RTCSessionDescription;
+    return typeof Ctor === "function" ? new Ctor(init) : init;
+  }
+
+  private createIceCandidate(init: RTCIceCandidateInit): RTCIceCandidateInit {
+    const Ctor = this.config.rtc?.RTCIceCandidate ?? (globalThis as any).RTCIceCandidate;
+    return typeof Ctor === "function" ? new Ctor(init) : init;
+  }
+
   public async connect(): Promise<void> {
-    if (typeof window === "undefined" || typeof RTCPeerConnection === "undefined") {
-      throw new Error("RealSafeMesh requires a browser or WebRTC-compliant environment.");
+    const PeerConnectionCtor = this.getRtcPeerConnection();
+    if (typeof PeerConnectionCtor !== "function") {
+      throw new Error(
+        "RealSafeMesh requires a WebRTC RTCPeerConnection implementation. In Node.js, pass one via config.rtc (e.g. from 'node-datachannel', 'werift', or '@roamresearch/wrtc')."
+      );
     }
 
     this.isDisposed = false;
@@ -292,7 +333,7 @@ export class RealSafeMesh {
       });
     }
 
-    this.pc = new RTCPeerConnection({
+    this.pc = new PeerConnectionCtor({
       iceServers: this.config.iceServers || DEFAULT_ICE_SERVERS,
       iceCandidatePoolSize: 4,
       bundlePolicy: "max-bundle",
@@ -303,11 +344,7 @@ export class RealSafeMesh {
       if (event.candidate && !this.isDisposed) {
         const candJson = event.candidate.toJSON();
         this.localCandidates.push(candJson);
-        this.config.signalDispatcher(
-          this.config.targetPeerId,
-          "candidate",
-          candJson
-        );
+        this.emitSignal("candidate", candJson);
       }
     };
 
@@ -317,7 +354,7 @@ export class RealSafeMesh {
         if (!this.isPolite) {
           this.renegotiate(true);
         } else {
-          this.config.signalDispatcher(this.config.targetPeerId, "ready", { iceRestart: true });
+          this.emitSignal("ready", { iceRestart: true });
         }
       }
     };
@@ -357,7 +394,7 @@ export class RealSafeMesh {
         }
       };
       // Send ready signal to prompt offer dispatch
-      this.config.signalDispatcher(this.config.targetPeerId, "ready", { timestamp: Date.now() });
+      this.emitSignal("ready", { timestamp: Date.now() });
     }
   }
 
@@ -419,7 +456,7 @@ export class RealSafeMesh {
       }
       await this.renegotiate(iceRestart);
     } else {
-      this.config.signalDispatcher(this.config.targetPeerId, "ready", { iceRestart });
+      this.emitSignal("ready", { iceRestart });
     }
   }
 
@@ -784,7 +821,7 @@ export class RealSafeMesh {
         } catch {}
       }
 
-      await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
+      await this.pc.setRemoteDescription(this.createSessionDescription(payload));
       while (this.pendingCandidates.length > 0) {
         const cand = this.pendingCandidates.shift();
         if (cand) await this.pc.addIceCandidate(cand).catch(() => {});
@@ -793,15 +830,11 @@ export class RealSafeMesh {
       const answer = await this.pc.createAnswer();
       await this.pc.setLocalDescription(answer);
       if (this.pc.localDescription && !this.isDisposed) {
-        this.config.signalDispatcher(
-          this.config.targetPeerId,
-          "answer",
-          this.pc.localDescription
-        );
+        this.emitSignal("answer", this.pc.localDescription);
       }
     } else if (type === "answer") {
       if (this.pc.signalingState === "have-local-offer") {
-        await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
+        await this.pc.setRemoteDescription(this.createSessionDescription(payload));
         this.isNegotiating = false;
         while (this.pendingCandidates.length > 0) {
           const cand = this.pendingCandidates.shift();
@@ -812,7 +845,7 @@ export class RealSafeMesh {
       const candidates = Array.isArray(payload) ? payload : [payload];
       for (const candItem of candidates) {
         if (!candItem) continue;
-        const candidate = new RTCIceCandidate(candItem);
+        const candidate = this.createIceCandidate(candItem);
         if (this.pc.remoteDescription && this.pc.remoteDescription.type) {
           await this.pc.addIceCandidate(candidate).catch(() => {});
         } else {
@@ -830,17 +863,9 @@ export class RealSafeMesh {
       // Fast-Path: If local offer is already generated, re-transmit it with all gathered candidates immediately
       if (this.pc.signalingState === "have-local-offer") {
         if (!iceRestart && this.pc.localDescription && !this.isDisposed) {
-          this.config.signalDispatcher(
-            this.config.targetPeerId,
-            "offer",
-            this.pc.localDescription
-          );
+          this.emitSignal("offer", this.pc.localDescription);
           for (const cand of this.localCandidates) {
-            this.config.signalDispatcher(
-              this.config.targetPeerId,
-              "candidate",
-              cand
-            );
+            this.emitSignal("candidate", cand);
           }
           this.isNegotiating = false;
           return;
@@ -854,17 +879,9 @@ export class RealSafeMesh {
       }
       await this.pc.setLocalDescription(offer);
       if (this.pc.localDescription && !this.isDisposed) {
-        this.config.signalDispatcher(
-          this.config.targetPeerId,
-          "offer",
-          this.pc.localDescription
-        );
+        this.emitSignal("offer", this.pc.localDescription);
         for (const cand of this.localCandidates) {
-          this.config.signalDispatcher(
-            this.config.targetPeerId,
-            "candidate",
-            cand
-          );
+          this.emitSignal("candidate", cand);
         }
       }
     } catch (err) {

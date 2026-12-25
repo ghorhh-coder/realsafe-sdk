@@ -113,6 +113,26 @@ const mesh = new RealSafeMesh({
 });
 ```
 
+### Option C: Node.js Runtime (`config.rtc`)
+
+Node.js has built-in `fetch` and `crypto.subtle` (v20+), so you only pass a WebRTC implementation via `rtc` (no `window` or `globalThis` mutation required):
+
+```typescript
+import { RealSafe } from "@realsafe/sdk";
+import * as wrtc from "node-datachannel/polyfill"; // or werift / @roamresearch/wrtc
+
+const realsafe = new RealSafe({ apiKey: "rs_live_chat_core_..." });
+const mesh = realsafe.mesh({
+  room: "node-room-1",
+  peerId: "node-alice",
+  targetPeerId: "node-bob",
+  rtc: wrtc,
+  onError: (err) => console.error("RealSafe error:", err),
+  onMessage: (data) => console.log("P2P message:", data),
+});
+await mesh.connect();
+```
+
 ---
 
 ## Public API Surface
@@ -138,7 +158,7 @@ const mesh = new RealSafeMesh({
 
 ## Verification & Local Testing
 
-Run strict TypeScript compilation and the 17-suite cryptographic/protocol verification harness (50 assertions):
+Run strict TypeScript compilation and the 19-suite cryptographic/protocol verification harness (55 assertions):
 
 ```bash
 npm install
