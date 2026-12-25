@@ -140,7 +140,15 @@ interface WasmExports {
   maskPayload: (offset: number, length: number, key: number) => void;
 }
 
+const MAX_WASM_PAYLOAD_BYTES = 16 * 1024 * 1024;
 let wasmInstancePromise: Promise<WasmExports> | null = null;
+let wasmMutex: Promise<void> = Promise.resolve();
+
+function withWasmLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = wasmMutex.then(fn, fn);
+  wasmMutex = next.then(() => undefined, () => undefined);
+  return next;
+}
 
 export async function getRealSafeWasmCore(): Promise<WasmExports> {
   if (wasmInstancePromise) return wasmInstancePromise;
@@ -187,98 +195,98 @@ export async function getRealSafeWasmCore(): Promise<WasmExports> {
 }
 
 /**
- * Fast Sovereign Packet Framer (Powered by WASM)
- * Formats data payloads into binary frames with CRC32 verification
+ * Fast Packet Framer (Powered by WASM)
+ * Formats data payloads into RSF1 binary frames with CRC-32 integrity checksum.
+ * NOTE: XOR masking is obfuscation for framing only — NOT encryption.
+ * Confidentiality is provided by WebRTC DTLS and RealSafeCrypto AES-256-GCM.
  */
 export async function framePacketWasm(
   payload: Uint8Array,
   packetType: number = 0x01
 ): Promise<Uint8Array> {
-  const wasm = await getRealSafeWasmCore();
-  const headerSize = 12; // 4 bytes magic, 2 bytes type, 2 bytes reserved, 4 bytes CRC
-  const totalLength = headerSize + payload.byteLength;
-
-  // Ensure wasm memory capacity
-  const requiredPages = Math.ceil(totalLength / 65536) + 1;
-  const currentPages = wasm.memory.buffer.byteLength / 65536;
-  if (requiredPages > currentPages) {
-    wasm.memory.grow(requiredPages - currentPages);
+  if (payload.byteLength > MAX_WASM_PAYLOAD_BYTES) {
+    throw new Error(`WASM frame payload (${payload.byteLength}B) exceeds ${MAX_WASM_PAYLOAD_BYTES}B limit.`);
   }
+  return withWasmLock(async () => {
+    const wasm = await getRealSafeWasmCore();
+    const headerSize = 12; // 4 bytes magic, 2 bytes type, 2 bytes reserved, 4 bytes CRC
+    const totalLength = headerSize + payload.byteLength;
 
-  const memoryBuffer = wasm.memory.buffer;
-  const memoryU8 = new Uint8Array(memoryBuffer);
-  const memoryView = new DataView(memoryBuffer);
+    // Ensure wasm memory capacity
+    const requiredPages = Math.ceil(totalLength / 65536) + 1;
+    const currentPages = wasm.memory.buffer.byteLength / 65536;
+    if (requiredPages > currentPages) {
+      wasm.memory.grow(requiredPages - currentPages);
+    }
 
-  // Write Magic "RSF1"
-  memoryView.setUint32(0, WASM_MAGIC, true);
-  // Write Packet Type
-  memoryView.setUint16(4, packetType, true);
-  memoryView.setUint16(6, 0x0000, true);
+    const memoryBuffer = wasm.memory.buffer;
+    const memoryU8 = new Uint8Array(memoryBuffer);
+    const memoryView = new DataView(memoryBuffer);
 
-  // Copy payload to offset 12
-  memoryU8.set(payload, headerSize);
+    memoryView.setUint32(0, WASM_MAGIC, true);
+    memoryView.setUint16(4, packetType, true);
+    memoryView.setUint16(6, 0x0000, true);
+    memoryU8.set(payload, headerSize);
 
-  // Calculate CRC-32 in WebAssembly
-  const crc = wasm.calculateCRC32(headerSize, payload.byteLength);
-  memoryView.setUint32(8, crc, true);
+    const crc = wasm.calculateCRC32(headerSize, payload.byteLength) >>> 0;
+    memoryView.setUint32(8, crc, true);
 
-  // Optional rolling mask to prevent MITM DPI inspection
-  const rollingKey = 0x5a;
-  wasm.maskPayload(headerSize, payload.byteLength, rollingKey);
+    const framingMask = 0x5a;
+    wasm.maskPayload(headerSize, payload.byteLength, framingMask);
 
-  // Return framed packet clone
-  const framed = new Uint8Array(totalLength);
-  framed.set(new Uint8Array(memoryBuffer, 0, totalLength));
-  return framed;
+    const framed = new Uint8Array(totalLength);
+    framed.set(new Uint8Array(memoryBuffer, 0, totalLength));
+    return framed;
+  });
 }
 
 /**
- * Fast Sovereign Packet Deframer (Powered by WASM)
+ * Fast Packet Deframer (Powered by WASM)
  */
 export async function deframePacketWasm(
   packet: Uint8Array
 ): Promise<{ valid: boolean; packetType: number; payload: Uint8Array }> {
-  if (packet.byteLength < 12) {
+  if (packet.byteLength < 12 || packet.byteLength > MAX_WASM_PAYLOAD_BYTES + 12) {
     return { valid: false, packetType: 0, payload: new Uint8Array(0) };
   }
 
-  const wasm = await getRealSafeWasmCore();
-  const headerSize = 12;
-  const totalLength = packet.byteLength;
+  return withWasmLock(async () => {
+    const wasm = await getRealSafeWasmCore();
+    const headerSize = 12;
+    const totalLength = packet.byteLength;
 
-  const requiredPages = Math.ceil(totalLength / 65536) + 1;
-  const currentPages = wasm.memory.buffer.byteLength / 65536;
-  if (requiredPages > currentPages) {
-    wasm.memory.grow(requiredPages - currentPages);
-  }
+    const requiredPages = Math.ceil(totalLength / 65536) + 1;
+    const currentPages = wasm.memory.buffer.byteLength / 65536;
+    if (requiredPages > currentPages) {
+      wasm.memory.grow(requiredPages - currentPages);
+    }
 
-  const memoryBuffer = wasm.memory.buffer;
-  const memoryU8 = new Uint8Array(memoryBuffer);
-  const memoryView = new DataView(memoryBuffer);
+    const memoryBuffer = wasm.memory.buffer;
+    const memoryU8 = new Uint8Array(memoryBuffer);
+    const memoryView = new DataView(memoryBuffer);
 
-  memoryU8.set(packet, 0);
+    memoryU8.set(packet, 0);
 
-  // 1. Verify Magic in WASM
-  const isMagicValid = wasm.verifyMagic(0);
-  if (!isMagicValid) {
-    return { valid: false, packetType: 0, payload: new Uint8Array(0) };
-  }
+    const isMagicValid = wasm.verifyMagic(0);
+    if (!isMagicValid) {
+      return { valid: false, packetType: 0, payload: new Uint8Array(0) };
+    }
 
-  const packetType = memoryView.getUint16(4, true);
-  const expectedCrc = memoryView.getUint32(8, true);
-  const payloadLength = totalLength - headerSize;
+    const packetType = memoryView.getUint16(4, true);
+    const expectedCrc = memoryView.getUint32(8, true);
+    const payloadLength = totalLength - headerSize;
 
-  // Unmask payload
-  const rollingKey = 0x5a;
-  wasm.maskPayload(headerSize, payloadLength, rollingKey);
+    const framingMask = 0x5a;
+    wasm.maskPayload(headerSize, payloadLength, framingMask);
 
-  // Verify CRC32 in WASM
-  const actualCrc = wasm.calculateCRC32(headerSize, payloadLength);
-  if (actualCrc !== expectedCrc) {
-    return { valid: false, packetType: 0, payload: new Uint8Array(0) };
-  }
+    // WASM returns signed i32; normalize to unsigned u32 before comparing with DataView.getUint32.
+    const actualCrc = wasm.calculateCRC32(headerSize, payloadLength) >>> 0;
+    if (actualCrc !== expectedCrc) {
+      return { valid: false, packetType: 0, payload: new Uint8Array(0) };
+    }
 
-  const payload = new Uint8Array(payloadLength);
-  payload.set(new Uint8Array(memoryBuffer, headerSize, payloadLength));
-  return { valid: true, packetType, payload };
+    const payload = new Uint8Array(payloadLength);
+    payload.set(new Uint8Array(memoryBuffer, headerSize, payloadLength));
+    return { valid: true, packetType, payload };
+  });
 }

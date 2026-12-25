@@ -651,6 +651,209 @@ async function runTests() {
   }
   assert(missingRtcThrew, "RealSafeMesh.connect() throws actionable config.rtc error when RTCPeerConnection is missing");
 
+  // 20. v0.3.0 werift Compatibility: omit iceCandidatePoolSize by default with config.rtc
+  console.log("\nTEST 20: werift-style iceCandidatePoolSize Omission & Zero openrelayproject");
+  let sawPoolSize = false;
+  class StrictPoolPc extends FakeRtcPc {
+    constructor(cfg) {
+      super(cfg);
+      if (cfg && cfg.iceCandidatePoolSize && cfg.iceCandidatePoolSize > 0) {
+        sawPoolSize = true;
+        throw new Error("iceCandidatePoolSize > 0 is not supported");
+      }
+      this.seenIceServers = cfg?.iceServers || [];
+    }
+  }
+  const strictMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    rtc: { RTCPeerConnection: StrictPoolPc },
+    signalDispatcher: () => {},
+  });
+  await strictMesh.connect();
+  const iceText = JSON.stringify(strictMesh.pc.seenIceServers);
+  strictMesh.disconnect();
+  assert(!sawPoolSize, "config.rtc omits iceCandidatePoolSize by default (werift@0.29.4 compatible)");
+  assert(!iceText.includes("openrelayproject"), "DEFAULT_ICE_SERVERS contains zero openrelayproject hardcoded creds");
+
+  // 21. v0.3.0 rawMode & Configurable replayWindowMs
+  console.log("\nTEST 21: rawMode Inner Keys & Configurable replayWindowMs");
+  const rawReceived = [];
+  const rawMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    rawMode: true,
+    replayWindowMs: 0,
+    signalDispatcher: () => {},
+    onMessage: (p) => rawReceived.push(p),
+  });
+  const rawDc = {
+    readyState: "open",
+    binaryType: "blob",
+    bufferedAmountLowThreshold: 0,
+    onbufferedamountlow: null,
+    onopen: null,
+    onclose: null,
+    onmessage: null,
+    send: () => {},
+    close: () => {},
+  };
+  rawMesh.setupDataChannel(rawDc);
+  await rawDc.onmessage({
+    data: JSON.stringify({
+      id: "stale-but-allowed",
+      sequenceNumber: 1,
+      nonce: "n1",
+      type: "MESSAGE",
+      payload: { constructor: "preserved", prototype: "preserved" },
+      timestamp: Date.now() - 300_000,
+    }),
+  });
+  rawMesh.disconnect();
+  assert(
+    rawReceived.length === 1 && rawReceived[0].constructor === "preserved",
+    "rawMode + replayWindowMs=0 delivers stale-clock messages with constructor/prototype keys intact"
+  );
+
+  // 22. v0.3.0 FILE_START Bomb Guard, FILE_CANCEL & Fail-Closed Encryption/Checksum
+  console.log("\nTEST 22: File Transfer Bounds, Cancel & Fail-Closed Security");
+  const fileErrors = [];
+  const fileProgressEvents = [];
+  const fileReceived = [];
+  const ftMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    maxFileChunks: 4,
+    maxConcurrentFileTransfers: 1,
+    signalDispatcher: () => {},
+    onError: (e) => fileErrors.push(e.message),
+    onFileProgress: (p) => fileProgressEvents.push(p),
+    onFileReceived: (f) => fileReceived.push(f),
+  });
+  const ftDc = { ...rawDc };
+  ftMesh.setupDataChannel(ftDc);
+  await ftDc.onmessage({
+    data: JSON.stringify({
+      id: "bomb-1",
+      sequenceNumber: 1,
+      nonce: "n1",
+      type: "FILE_START",
+      payload: { fileId: "f-bomb", fileName: "bomb.bin", fileSize: 100, mimeType: "application/octet-stream", totalChunks: 999999 },
+      timestamp: Date.now(),
+    }),
+  });
+  assert(ftMesh.activeReceivingTransfers.size === 0 && fileErrors.length >= 1, "Oversized totalChunks FILE_START rejected before allocation");
+
+  await ftDc.onmessage({
+    data: JSON.stringify({
+      id: "enc-1",
+      sequenceNumber: 2,
+      nonce: "n2",
+      type: "FILE_START",
+      payload: { fileId: "f-enc", fileName: "sec.bin", fileSize: 5, mimeType: "application/octet-stream", totalChunks: 1, isEncrypted: true, iv: "AAAA" },
+      timestamp: Date.now(),
+    }),
+  });
+  await ftDc.onmessage({
+    data: JSON.stringify({
+      id: "enc-2",
+      sequenceNumber: 3,
+      nonce: "n3",
+      type: "FILE_CHUNK",
+      payload: { fileId: "f-enc", chunkIndex: 0, data: Buffer.from("hello").toString("base64") },
+      timestamp: Date.now(),
+    }),
+  });
+  await ftDc.onmessage({
+    data: JSON.stringify({
+      id: "enc-3",
+      sequenceNumber: 4,
+      nonce: "n4",
+      type: "FILE_END",
+      payload: { fileId: "f-enc" },
+      timestamp: Date.now(),
+    }),
+  });
+  assert(fileReceived.length === 0 && fileProgressEvents.some((p) => p.status === "error"), "Encrypted file without keys fails closed (zero raw ciphertext delivered)");
+
+  await ftDc.onmessage({
+    data: JSON.stringify({
+      id: "can-1",
+      sequenceNumber: 5,
+      nonce: "n5",
+      type: "FILE_START",
+      payload: { fileId: "f-can", fileName: "c.bin", fileSize: 5, mimeType: "application/octet-stream", totalChunks: 1 },
+      timestamp: Date.now(),
+    }),
+  });
+  await ftDc.onmessage({
+    data: JSON.stringify({
+      id: "can-2",
+      sequenceNumber: 6,
+      nonce: "n6",
+      type: "FILE_CANCEL",
+      payload: { fileId: "f-can" },
+      timestamp: Date.now(),
+    }),
+  });
+  assert(ftMesh.activeReceivingTransfers.size === 0 && fileProgressEvents.some((p) => p.status === "cancelled"), "FILE_CANCEL removes transfer and clears timer");
+  ftMesh.disconnect();
+
+  // 23. v0.3.0 Large > 100 KB RealSafeCrypto Roundtrip (No Stack Overflow)
+  console.log("\nTEST 23: Large Payload RealSafeCrypto Roundtrip & Derived-Key Cache");
+  const bigPlain = "SOVEREIGN-" + "X".repeat(120_000);
+  const bigEnc = await RealSafeCrypto.encrypt(bigPlain, kpA.privateKey, kpB.publicKey);
+  const bigDec = await RealSafeCrypto.decrypt(bigEnc.cipherText, bigEnc.iv, kpB.privateKey, kpA.publicKey);
+  assert(bigDec === bigPlain, "120 KB RealSafeCrypto.encrypt/decrypt succeeds without call-stack overflow");
+
+  // 24. v0.3.0 Concurrent WASM Framing Integrity (Mutex Serialized)
+  console.log("\nTEST 24: Concurrent WASM Framing Mutex Safety");
+  const concurrentPayloads = Array.from({ length: 12 }, (_, i) =>
+    new TextEncoder().encode(`packet-${i}-${"Z".repeat(i * 1000)}`)
+  );
+  const concurrentFramed = await Promise.all(concurrentPayloads.map((p, i) => framePacketWasm(p, i + 1)));
+  const concurrentDeframed = await Promise.all(concurrentFramed.map((f) => deframePacketWasm(f)));
+  const allMatch = concurrentDeframed.every(
+    (d, i) => d.valid && d.packetType === i + 1 && Buffer.compare(Buffer.from(d.payload), Buffer.from(concurrentPayloads[i])) === 0
+  );
+  assert(allMatch, "12 concurrent framePacketWasm/deframePacketWasm calls preserve every byte without linear-memory corruption");
+
+  // 25. v0.3.0 HybridRouter Fails Explicitly on Unimplemented SFrame Transform
+  console.log("\nTEST 25: HybridRouter Explicit Error on Unimplemented SFrame Transform");
+  let sframeThrew = false;
+  try {
+    router.setupZeroKnowledgeFrameTransforms({ createEncodedStreams: () => {} }, kpA.privateKey);
+  } catch (err) {
+    sframeThrew = String(err?.message || "").includes("not implemented");
+  }
+  assert(sframeThrew, "setupZeroKnowledgeFrameTransforms throws instead of forwarding plaintext");
+
+  // 26. v0.3.0 Cloud Signaling Stops Retrying on 403 Invalid Key
+  console.log("\nTEST 26: RealSafeCloudSignal Stops Polling on Terminal 403");
+  let pollHits = 0;
+  const authSrv = http.createServer((_req, res) => {
+    pollHits++;
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "revoked", code: "INVALID_API_KEY" }));
+  });
+  await new Promise((resolve) => authSrv.listen(0, "127.0.0.1", resolve));
+  const authAddr = authSrv.address();
+  try {
+    const cloudStop = new RealSafeCloudSignal({
+      apiKey: "rs_live_revoked",
+      room: "r1",
+      peerId: "p1",
+      endpoint: `http://127.0.0.1:${authAddr.port}`,
+      pollIntervalMs: 250,
+    });
+    cloudStop.start();
+    await new Promise((r) => setTimeout(r, 700));
+    cloudStop.stop();
+    assert(pollHits === 1, `RealSafeCloudSignal halted after first 403 (hits=${pollHits})`);
+  } finally {
+    await new Promise((resolve) => authSrv.close(resolve));
+  }
+
   console.log("\n=================================================");
   console.log(` Results: ${passedCount} PASSED, ${failedCount} FAILED`);
   console.log("=================================================");

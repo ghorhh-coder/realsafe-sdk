@@ -48,6 +48,12 @@ export interface RealSafeConfig {
   tier?: RealSafeTier;
   isInitiator?: boolean;
   iceServers?: RTCIceServer[];
+  iceCandidatePoolSize?: number;
+  replayWindowMs?: number;
+  rawMode?: boolean;
+  maxConcurrentFileTransfers?: number;
+  fileTransferTimeoutMs?: number;
+  maxFileChunks?: number;
   rtc?: RealSafeRtcImplementation;
   encryptionKeys?: {
     privateKey: CryptoKey;
@@ -113,24 +119,25 @@ export interface RealSafeMessage {
 }
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.cloudflare.com:3478" },
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
-  { urls: "stun:stun.cloudflare.com:3478" },
-  { urls: "stun:global.stun.twilio.com:3478" },
-  {
-    urls: [
-      "turn:openrelay.metered.ca:80",
-      "turn:openrelay.metered.ca:443",
-      "turn:openrelay.metered.ca:443?transport=tcp",
-      "turns:openrelay.metered.ca:443?transport=tcp",
-      "turns:openrelay.metered.ca:5349?transport=tcp",
-    ],
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
 ];
 
 const CHUNK_SIZE = 32 * 1024; // 32 KB chunk size (strictly safe within SCTP limit)
+const DEFAULT_MAX_FILE_CHUNKS = 16_384;
+const DEFAULT_MAX_CONCURRENT_TRANSFERS = 4;
+const DEFAULT_FILE_TRANSFER_TIMEOUT_MS = 30_000;
+
+function randomToken(bytes = 8): string {
+  const buf = new Uint8Array(bytes);
+  getCrypto().getRandomValues(buf);
+  let out = "";
+  for (let i = 0; i < buf.length; i++) {
+    out += buf[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
 
 /**
  * Prototype Pollution Defense: Recursively checks and sanitizes JSON objects.
@@ -226,9 +233,13 @@ export class RealSafeMesh {
   // Monotonic outbound sequence counter
   private outboundSequence = 0;
 
-  // Anti-Replay Protection: Sliding window cache (Max 60 seconds)
-  private readonly replayWindowMs = 60_000;
+  // Anti-Replay Protection: Sliding window cache (configurable; 0 or Infinity disables timestamp cutoff)
+  private readonly replayWindowMs: number;
+  private readonly maxConcurrentFileTransfers: number;
+  private readonly fileTransferTimeoutMs: number;
+  private readonly maxFileChunks: number;
   private seenMessageIds = new Map<string, number>();
+  private signalQueue: Promise<void> = Promise.resolve();
 
   // Inbound File Streaming Buffer
   private activeReceivingTransfers = new Map<
@@ -238,6 +249,7 @@ export class RealSafeMesh {
       chunks: Array<Uint8Array | null>;
       receivedBytes: number;
       receivedChunksCount: number;
+      timer: ReturnType<typeof setTimeout>;
     }
   >();
 
@@ -281,6 +293,11 @@ export class RealSafeMesh {
         ? config.isInitiator
         : config.peerId < config.targetPeerId;
     this.isPolite = !isInitiator;
+    this.replayWindowMs =
+      config.replayWindowMs === undefined ? 60_000 : config.replayWindowMs;
+    this.maxConcurrentFileTransfers = Math.max(1, config.maxConcurrentFileTransfers ?? DEFAULT_MAX_CONCURRENT_TRANSFERS);
+    this.fileTransferTimeoutMs = Math.max(1000, config.fileTransferTimeoutMs ?? DEFAULT_FILE_TRANSFER_TIMEOUT_MS);
+    this.maxFileChunks = Math.max(1, config.maxFileChunks ?? DEFAULT_MAX_FILE_CHUNKS);
   }
 
   private emitSignal(type: string, payload: any): void {
@@ -333,11 +350,17 @@ export class RealSafeMesh {
       });
     }
 
-    this.pc = new PeerConnectionCtor({
+    const rtcConfig: RTCConfiguration = {
       iceServers: this.config.iceServers || DEFAULT_ICE_SERVERS,
-      iceCandidatePoolSize: 4,
       bundlePolicy: "max-bundle",
-    });
+    };
+    // Omit iceCandidatePoolSize unless explicitly requested (werift@0.29.4 throws when > 0).
+    if (this.config.iceCandidatePoolSize !== undefined && this.config.iceCandidatePoolSize > 0) {
+      rtcConfig.iceCandidatePoolSize = this.config.iceCandidatePoolSize;
+    } else if (!this.config.rtc && this.config.iceCandidatePoolSize === undefined) {
+      rtcConfig.iceCandidatePoolSize = 4;
+    }
+    this.pc = new PeerConnectionCtor(rtcConfig);
 
     this.localCandidates = [];
     this.pc.onicecandidate = (event) => {
@@ -374,8 +397,12 @@ export class RealSafeMesh {
 
     this.pc.ontrack = (event) => {
       if (this.config.onTrack && !this.isDisposed) {
-        const stream = event.streams[0] || new MediaStream([event.track]);
-        this.config.onTrack(stream, event.track);
+        const stream =
+          event.streams[0] ||
+          (typeof MediaStream !== "undefined" ? new MediaStream([event.track]) : undefined);
+        if (stream) {
+          this.config.onTrack(stream, event.track);
+        }
       }
     };
 
@@ -481,9 +508,9 @@ export class RealSafeMesh {
       try {
         dc.send(
           JSON.stringify({
-            id: `ping-${Date.now()}`,
+            id: `ping-${Date.now()}-${randomToken(4)}`,
             sequenceNumber: ++this.outboundSequence,
-            nonce: Math.random().toString(36).substring(2, 10),
+            nonce: randomToken(8),
             type: "PING",
             payload: null,
             timestamp: Date.now(),
@@ -496,9 +523,9 @@ export class RealSafeMesh {
           try {
             dc.send(
               JSON.stringify({
-                id: `ping-${Date.now()}`,
+                id: `ping-${Date.now()}-${randomToken(4)}`,
                 sequenceNumber: ++this.outboundSequence,
-                nonce: Math.random().toString(36).substring(2, 10),
+                nonce: randomToken(8),
                 type: "PING",
                 payload: null,
                 timestamp: Date.now(),
@@ -512,12 +539,22 @@ export class RealSafeMesh {
 
     dc.onclose = () => {
       this.setState("disconnected", null);
-      if (this.pingInterval) clearInterval(this.pingInterval);
+      if (this.pingInterval) {
+        clearInterval(this.pingInterval);
+        this.pingInterval = null;
+      }
+      if (this.bufferDrainResolve) {
+        const resolve = this.bufferDrainResolve;
+        this.bufferDrainResolve = null;
+        resolve();
+      }
     };
 
     dc.onmessage = async (event) => {
       try {
-        const msg: RealSafeMessage = safeJsonParse(event.data);
+        const msg: RealSafeMessage = this.config.rawMode
+          ? (JSON.parse(event.data) as RealSafeMessage)
+          : safeJsonParse(event.data);
 
         // Anti-Replay Validation
         if (!this.validateMessageFreshness(msg)) {
@@ -528,9 +565,9 @@ export class RealSafeMesh {
           try {
             dc.send(
               JSON.stringify({
-                id: `pong-${Date.now()}`,
+                id: `pong-${Date.now()}-${randomToken(4)}`,
                 sequenceNumber: ++this.outboundSequence,
-                nonce: Math.random().toString(36).substring(2, 10),
+                nonce: randomToken(8),
                 type: "PONG",
                 payload: msg.timestamp,
                 timestamp: Date.now(),
@@ -549,13 +586,74 @@ export class RealSafeMesh {
         // ==========================================
         // CHUNKED RICH MEDIA STREAMING PROTOCOL
         // ==========================================
+        if (msg.type === "FILE_CANCEL") {
+          const fileId = msg.payload?.fileId;
+          if (typeof fileId === "string") {
+            const existing = this.activeReceivingTransfers.get(fileId);
+            if (existing) {
+              clearTimeout(existing.timer);
+              this.activeReceivingTransfers.delete(fileId);
+              this.config.onFileProgress?.({
+                fileId,
+                fileName: existing.metadata.fileName,
+                bytesTransferred: existing.receivedBytes,
+                totalBytes: existing.metadata.fileSize,
+                percentage: 0,
+                chunksCompleted: existing.receivedChunksCount,
+                totalChunks: existing.metadata.totalChunks,
+                status: "cancelled",
+              });
+            }
+          }
+          return;
+        }
+
         if (msg.type === "FILE_START") {
           const meta: FileTransferMetadata = msg.payload;
+          const limits = this.getTierLimits();
+          if (
+            !meta ||
+            typeof meta.fileId !== "string" ||
+            typeof meta.totalChunks !== "number" ||
+            !Number.isInteger(meta.totalChunks) ||
+            meta.totalChunks < 1 ||
+            meta.totalChunks > this.maxFileChunks ||
+            typeof meta.fileSize !== "number" ||
+            meta.fileSize < 0 ||
+            meta.fileSize > limits.maxFileSizeBytes
+          ) {
+            this.config.onError?.(new SecurityError("Rejected invalid or oversized FILE_START metadata."));
+            return;
+          }
+          if (this.activeReceivingTransfers.size >= this.maxConcurrentFileTransfers) {
+            this.config.onError?.(new SecurityError("Rejected FILE_START: too many concurrent transfers."));
+            return;
+          }
+          const timer = setTimeout(() => {
+            const stale = this.activeReceivingTransfers.get(meta.fileId);
+            if (stale) {
+              this.activeReceivingTransfers.delete(meta.fileId);
+              this.config.onFileProgress?.({
+                fileId: meta.fileId,
+                fileName: meta.fileName,
+                bytesTransferred: stale.receivedBytes,
+                totalBytes: meta.fileSize,
+                percentage: 0,
+                chunksCompleted: stale.receivedChunksCount,
+                totalChunks: meta.totalChunks,
+                status: "error",
+                error: "File transfer timed out waiting for remaining chunks.",
+              });
+            }
+          }, this.fileTransferTimeoutMs);
+          (timer as { unref?: () => void }).unref?.();
+
           this.activeReceivingTransfers.set(meta.fileId, {
             metadata: meta,
             chunks: new Array(meta.totalChunks).fill(null),
             receivedBytes: 0,
             receivedChunksCount: 0,
+            timer,
           });
 
           if (this.config.onFileProgress) {
@@ -574,12 +672,27 @@ export class RealSafeMesh {
         }
 
         if (msg.type === "FILE_CHUNK") {
-          const { fileId, chunkIndex, totalChunks, data } = msg.payload;
+          const { fileId, chunkIndex, data } = msg.payload || {};
           const transfer = this.activeReceivingTransfers.get(fileId);
           if (!transfer) return;
+          if (
+            typeof chunkIndex !== "number" ||
+            !Number.isInteger(chunkIndex) ||
+            chunkIndex < 0 ||
+            chunkIndex >= transfer.metadata.totalChunks ||
+            typeof data !== "string"
+          ) {
+            return;
+          }
 
           // Cross-platform binary decoding
           const chunkBytes = fromBase64(data);
+          if (transfer.receivedBytes + chunkBytes.length > transfer.metadata.fileSize + 64) {
+            clearTimeout(transfer.timer);
+            this.activeReceivingTransfers.delete(fileId);
+            this.config.onError?.(new SecurityError("Rejected FILE_CHUNK: exceeds declared fileSize."));
+            return;
+          }
 
           if (!transfer.chunks[chunkIndex]) {
             transfer.chunks[chunkIndex] = chunkBytes;
@@ -588,7 +701,9 @@ export class RealSafeMesh {
           }
 
           if (this.config.onFileProgress) {
-            const pct = Math.min(100, Math.round((transfer.receivedBytes / transfer.metadata.fileSize) * 100));
+            const pct = transfer.metadata.fileSize > 0
+              ? Math.min(100, Math.round((transfer.receivedBytes / transfer.metadata.fileSize) * 100))
+              : 100;
             this.config.onFileProgress({
               fileId,
               fileName: transfer.metadata.fileName,
@@ -604,9 +719,10 @@ export class RealSafeMesh {
         }
 
         if (msg.type === "FILE_END") {
-          const { fileId } = msg.payload;
+          const { fileId } = msg.payload || {};
           const transfer = this.activeReceivingTransfers.get(fileId);
           if (!transfer) return;
+          clearTimeout(transfer.timer);
 
           if (this.config.onFileProgress) {
             this.config.onFileProgress({
@@ -653,37 +769,52 @@ export class RealSafeMesh {
 
           let finalBytes: Uint8Array<any> = mergedBytes;
 
-          // Decrypt if E2EE was applied
-          if (transfer.metadata.isEncrypted && transfer.metadata.iv) {
-            if (this.config.encryptionKeys) {
-              try {
-                finalBytes = await RealSafeCrypto.decryptBytes(
-                  mergedBytes,
-                  transfer.metadata.iv,
-                  this.config.encryptionKeys.privateKey,
-                  this.config.encryptionKeys.peerPublicKey
-                );
-              } catch (err: any) {
-                if (this.config.onFileProgress) {
-                  this.config.onFileProgress({
-                    fileId,
-                    fileName: transfer.metadata.fileName,
-                    bytesTransferred: transfer.receivedBytes,
-                    totalBytes: transfer.metadata.fileSize,
-                    percentage: 100,
-                    chunksCompleted: transfer.receivedChunksCount,
-                    totalChunks: transfer.metadata.totalChunks,
-                    status: "error",
-                    error: "Decryption failure! File authentication tag invalid or corrupted.",
-                  });
-                }
-                this.activeReceivingTransfers.delete(fileId);
-                return;
+          // Fail closed when encrypted transfer metadata is present without keys.
+          if (transfer.metadata.isEncrypted) {
+            if (!transfer.metadata.iv || !this.config.encryptionKeys) {
+              if (this.config.onFileProgress) {
+                this.config.onFileProgress({
+                  fileId,
+                  fileName: transfer.metadata.fileName,
+                  bytesTransferred: transfer.receivedBytes,
+                  totalBytes: transfer.metadata.fileSize,
+                  percentage: 100,
+                  chunksCompleted: transfer.metadata.totalChunks,
+                  totalChunks: transfer.metadata.totalChunks,
+                  status: "error",
+                  error: "Encrypted file received without decryption keys or IV; refusing raw ciphertext delivery.",
+                });
               }
+              this.activeReceivingTransfers.delete(fileId);
+              return;
+            }
+            try {
+              finalBytes = await RealSafeCrypto.decryptBytes(
+                mergedBytes,
+                transfer.metadata.iv,
+                this.config.encryptionKeys.privateKey,
+                this.config.encryptionKeys.peerPublicKey
+              );
+            } catch {
+              if (this.config.onFileProgress) {
+                this.config.onFileProgress({
+                  fileId,
+                  fileName: transfer.metadata.fileName,
+                  bytesTransferred: transfer.receivedBytes,
+                  totalBytes: transfer.metadata.fileSize,
+                  percentage: 100,
+                  chunksCompleted: transfer.metadata.totalChunks,
+                  totalChunks: transfer.metadata.totalChunks,
+                  status: "error",
+                  error: "Decryption failure! File authentication tag invalid or corrupted.",
+                });
+              }
+              this.activeReceivingTransfers.delete(fileId);
+              return;
             }
           }
 
-          // Cryptographic Integrity Verification (SHA-256)
+          // Fail closed on SHA-256 verification error.
           let matchesChecksum = true;
           if (transfer.metadata.checksumSha256) {
             try {
@@ -694,7 +825,7 @@ export class RealSafeMesh {
                 .join("");
               matchesChecksum = computedHex === transfer.metadata.checksumSha256;
             } catch {
-              matchesChecksum = true; // Fallback if subtle digest unavailable
+              matchesChecksum = false;
             }
           }
 
@@ -750,14 +881,14 @@ export class RealSafeMesh {
           this.config.onMessage(msg.payload, metadata);
         }
       } catch (err) {
-        // Drop malformed packets safely
+        this.config.onError?.(err instanceof Error ? err : new Error(String(err)));
       }
     };
   }
 
   /**
    * Anti-Replay Sliding Window:
-   * 1. Rejects timestamp clock skew > 60s
+   * 1. Rejects timestamp clock skew > replayWindowMs (unless disabled with 0 or Infinity)
    * 2. Rejects duplicate message IDs
    * 3. Periodically evicts stale entries
    */
@@ -767,44 +898,56 @@ export class RealSafeMesh {
     }
 
     const now = Date.now();
-    if (Math.abs(now - msg.timestamp) > this.replayWindowMs) {
-      return false; // Stale packet (older than 60 seconds)
+    const checkWindow = Number.isFinite(this.replayWindowMs) && this.replayWindowMs > 0;
+    if (checkWindow && Math.abs(now - msg.timestamp) > this.replayWindowMs) {
+      return false;
     }
 
     if (this.seenMessageIds.has(msg.id)) {
-      return false; // Replay attempt detected!
+      return false;
     }
 
     this.seenMessageIds.set(msg.id, msg.timestamp);
 
-    // Evict old entries every 50 messages
     if (this.seenMessageIds.size > 200) {
-      const cutoff = now - this.replayWindowMs;
-      for (const [id, time] of this.seenMessageIds.entries()) {
-        if (time < cutoff) {
-          this.seenMessageIds.delete(id);
+      if (checkWindow) {
+        const cutoff = now - this.replayWindowMs;
+        for (const [id, time] of this.seenMessageIds.entries()) {
+          if (time < cutoff) {
+            this.seenMessageIds.delete(id);
+          }
         }
+      }
+      while (this.seenMessageIds.size > 1000) {
+        const oldest = this.seenMessageIds.keys().next().value;
+        if (oldest !== undefined) this.seenMessageIds.delete(oldest);
+        else break;
       }
     }
 
     return true;
   }
 
-  public async handleIncomingSignal(type: string, payload: any): Promise<void> {
+  public handleIncomingSignal(type: string, payload: any): Promise<void> {
+    // Serialize concurrent async signal operations to prevent SDP signalingState races.
+    const next = this.signalQueue.then(
+      () => this.processIncomingSignal(type, payload),
+      () => this.processIncomingSignal(type, payload)
+    );
+    this.signalQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  private async processIncomingSignal(type: string, payload: any): Promise<void> {
     if (!this.pc || this.isDisposed) return;
 
-    if (type === "ready") {
+    if (type === "ready" || type === "peer-ready") {
       if (!this.isPolite && this.currentState !== "connected") {
+        if ((this.isNegotiating || this.pc.signalingState === "have-local-offer") && !payload?.iceRestart) {
+          return;
+        }
         this.isNegotiating = false;
-        await this.startNegotiation(Boolean(payload?.iceRestart));
-      }
-      return;
-    }
-
-    if (type === "peer-ready") {
-      if (!this.isPolite && this.currentState !== "connected") {
-        this.isNegotiating = false;
-        await this.startNegotiation(false);
+        await this.startNegotiation(type === "ready" && Boolean(payload?.iceRestart));
       }
       return;
     }
@@ -885,7 +1028,7 @@ export class RealSafeMesh {
         }
       }
     } catch (err) {
-      console.warn("[RealSafeMesh] Renegotiate error:", err);
+      this.config.onError?.(err instanceof Error ? err : new Error(String(err)));
       this.isNegotiating = false;
     }
   }
@@ -931,9 +1074,9 @@ export class RealSafeMesh {
     if (this.dc && this.dc.readyState === "open") {
       try {
         const envelope: RealSafeMessage = {
-          id: `rs-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
+          id: `rs-${Date.now()}-${randomToken(8)}`,
           sequenceNumber: ++this.outboundSequence,
-          nonce: Math.random().toString(36).substring(2, 10),
+          nonce: randomToken(8),
           type: "MESSAGE",
           payload,
           timestamp: Date.now(),
@@ -996,7 +1139,7 @@ export class RealSafeMesh {
         : optionsOrProgress || {};
 
     const dc = this.dc;
-    const fileId = `file-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+    const fileId = `file-${Date.now()}-${randomToken(6)}`;
 
     let fileName = "attachment.bin";
     let fileSize = 0;
@@ -1225,16 +1368,35 @@ export class RealSafeMesh {
       clearInterval(this.pingInterval);
       this.pingInterval = null;
     }
+    if (this.bufferDrainResolve) {
+      const resolve = this.bufferDrainResolve;
+      this.bufferDrainResolve = null;
+      resolve();
+    }
+    for (const transfer of this.activeReceivingTransfers.values()) {
+      clearTimeout(transfer.timer);
+    }
+    this.activeReceivingTransfers.clear();
     if (this.dc) {
-      this.dc.close();
+      const dc = this.dc;
       this.dc = null;
+      dc.onopen = null;
+      dc.onclose = null;
+      dc.onmessage = null;
+      dc.onbufferedamountlow = null;
+      try { dc.close(); } catch {}
     }
     if (this.pc) {
-      this.pc.close();
+      const pc = this.pc;
       this.pc = null;
+      pc.onicecandidate = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.ontrack = null;
+      pc.ondatachannel = null;
+      try { pc.close(); } catch {}
     }
     this.seenMessageIds.clear();
-    this.activeReceivingTransfers.clear();
     this.setState("disconnected", null);
   }
 }
@@ -1246,6 +1408,32 @@ export class RealSafeMesh {
  * and SHA-256 Short Authentication String (SAS / Safety Number) fingerprinting.
  */
 export class RealSafeCrypto {
+  private static derivedKeyCache = new WeakMap<CryptoKey, WeakMap<CryptoKey, CryptoKey>>();
+
+  private static async deriveSharedAesKey(
+    privateKey: CryptoKey,
+    peerPublicKey: CryptoKey
+  ): Promise<CryptoKey> {
+    let byPeer = this.derivedKeyCache.get(privateKey);
+    const cached = byPeer?.get(peerPublicKey);
+    if (cached) return cached;
+
+    const subtle = getSubtleCrypto();
+    const sharedSecret = await subtle.deriveKey(
+      { name: "ECDH", public: peerPublicKey },
+      privateKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    if (!byPeer) {
+      byPeer = new WeakMap<CryptoKey, CryptoKey>();
+      this.derivedKeyCache.set(privateKey, byPeer);
+    }
+    byPeer.set(peerPublicKey, sharedSecret);
+    return sharedSecret;
+  }
+
   /**
    * Generates a client-side ECDH P-256 KeyPair
    */
@@ -1267,7 +1455,7 @@ export class RealSafeCrypto {
   public static async exportPublicKey(key: CryptoKey): Promise<string> {
     const subtle = getSubtleCrypto();
     const raw = await subtle.exportKey("spki", key);
-    return btoa(String.fromCharCode(...new Uint8Array(raw)));
+    return toBase64(new Uint8Array(raw));
   }
 
   /**
@@ -1275,12 +1463,10 @@ export class RealSafeCrypto {
    */
   public static async importPublicKey(base64: string): Promise<CryptoKey> {
     const subtle = getSubtleCrypto();
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const bytes = fromBase64(base64);
     return subtle.importKey(
       "spki",
-      bytes.buffer,
+      bytes as unknown as BufferSource,
       { name: "ECDH", namedCurve: "P-256" },
       true,
       []
@@ -1323,14 +1509,7 @@ export class RealSafeCrypto {
   ): Promise<{ cipherText: string; iv: string }> {
     const cryptoObj = getCrypto();
     const subtle = cryptoObj.subtle;
-
-    const sharedSecret = await subtle.deriveKey(
-      { name: "ECDH", public: peerPublicKey },
-      privateKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"]
-    );
+    const sharedSecret = await this.deriveSharedAesKey(privateKey, peerPublicKey);
 
     const iv = cryptoObj.getRandomValues(new Uint8Array(12));
     const encoded = new TextEncoder().encode(plainText);
@@ -1341,8 +1520,8 @@ export class RealSafeCrypto {
     );
 
     return {
-      cipherText: btoa(String.fromCharCode(...new Uint8Array(cipherBuffer))),
-      iv: btoa(String.fromCharCode(...iv)),
+      cipherText: toBase64(new Uint8Array(cipherBuffer)),
+      iv: toBase64(iv),
     };
   }
 
@@ -1356,30 +1535,16 @@ export class RealSafeCrypto {
     privateKey: CryptoKey,
     peerPublicKey: CryptoKey
   ): Promise<string> {
-    const cryptoObj = getCrypto();
-    const subtle = cryptoObj.subtle;
-
-    const sharedSecret = await subtle.deriveKey(
-      { name: "ECDH", public: peerPublicKey },
-      privateKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"]
-    );
-
-    const binaryIv = atob(ivBase64);
-    const iv = new Uint8Array(binaryIv.length);
-    for (let i = 0; i < binaryIv.length; i++) iv[i] = binaryIv.charCodeAt(i);
-
-    const binaryCipher = atob(cipherText);
-    const cipherBytes = new Uint8Array(binaryCipher.length);
-    for (let i = 0; i < binaryCipher.length; i++) cipherBytes[i] = binaryCipher.charCodeAt(i);
+    const subtle = getCrypto().subtle;
+    const sharedSecret = await this.deriveSharedAesKey(privateKey, peerPublicKey);
+    const iv = fromBase64(ivBase64);
+    const cipherBytes = fromBase64(cipherText);
 
     try {
       const decryptedBuffer = await subtle.decrypt(
-        { name: "AES-GCM", iv, tagLength: 128 },
+        { name: "AES-GCM", iv: iv as unknown as BufferSource, tagLength: 128 },
         sharedSecret,
-        cipherBytes.buffer
+        cipherBytes as unknown as BufferSource
       );
       return new TextDecoder().decode(decryptedBuffer);
     } catch {
@@ -1399,14 +1564,7 @@ export class RealSafeCrypto {
   ): Promise<{ cipherBytes: Uint8Array; iv: string }> {
     const cryptoObj = getCrypto();
     const subtle = cryptoObj.subtle;
-
-    const sharedSecret = await subtle.deriveKey(
-      { name: "ECDH", public: peerPublicKey },
-      privateKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"]
-    );
+    const sharedSecret = await this.deriveSharedAesKey(privateKey, peerPublicKey);
 
     const iv = cryptoObj.getRandomValues(new Uint8Array(12));
     const cipherBuffer = await subtle.encrypt(
@@ -1431,16 +1589,8 @@ export class RealSafeCrypto {
     privateKey: CryptoKey,
     peerPublicKey: CryptoKey
   ): Promise<Uint8Array> {
-    const cryptoObj = getCrypto();
-    const subtle = cryptoObj.subtle;
-
-    const sharedSecret = await subtle.deriveKey(
-      { name: "ECDH", public: peerPublicKey },
-      privateKey,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"]
-    );
+    const subtle = getCrypto().subtle;
+    const sharedSecret = await this.deriveSharedAesKey(privateKey, peerPublicKey);
 
     const iv = fromBase64(ivBase64);
     try {
