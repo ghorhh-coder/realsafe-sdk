@@ -563,6 +563,94 @@ async function runTests() {
     await new Promise((resolve) => server.close(resolve));
   }
 
+  // 18. Node.js Safety: Async Rejection / Sync Throw in signalDispatcher Must Not Crash Process
+  console.log("\nTEST 18: signalDispatcher Rejection & Sync Throw Safety (ECONNRESET)");
+  let unhandledCount = 0;
+  const onUnhandled = () => { unhandledCount++; };
+  process.on("unhandledRejection", onUnhandled);
+  const prevSdp2 = globalThis.RTCSessionDescription;
+  globalThis.RTCSessionDescription = class { constructor(d) { Object.assign(this, d); } };
+
+  try {
+    const caughtErrors = [];
+    const rejectMesh = new RealSafeMesh({
+      peerId: "bob",
+      targetPeerId: "alice",
+      signalDispatcher: async () => { throw new Error("read ECONNRESET"); },
+      onError: (err) => caughtErrors.push(err.message),
+    });
+    rejectMesh.pc = {
+      signalingState: "stable",
+      localDescription: null,
+      remoteDescription: null,
+      setLocalDescription: async (d) => { rejectMesh.pc.localDescription = d; },
+      setRemoteDescription: async (d) => { rejectMesh.pc.remoteDescription = d; },
+      createAnswer: async () => ({ type: "answer", sdp: "v=0-ans" }),
+      addIceCandidate: async () => {},
+    };
+    await rejectMesh.handleIncomingSignal("offer", { type: "offer", sdp: "v=0-off" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert(unhandledCount === 0, "Async signalDispatcher rejection (ECONNRESET) produces zero unhandledRejection events");
+    assert(caughtErrors.includes("read ECONNRESET"), "Async signalDispatcher rejection forwarded to config.onError");
+
+    const syncErrors = [];
+    const throwMesh = new RealSafeMesh({
+      peerId: "bob",
+      targetPeerId: "alice",
+      signalDispatcher: () => { throw new Error("sync transport failure"); },
+      onError: (err) => syncErrors.push(err.message),
+    });
+    throwMesh.pc = { signalingState: "stable" };
+    await throwMesh.startNegotiation(false);
+    assert(unhandledCount === 0 && syncErrors.includes("sync transport failure"), "Sync signalDispatcher throw caught and forwarded to config.onError");
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    globalThis.RTCSessionDescription = prevSdp2;
+  }
+
+  // 19. Node.js Runtime Compatibility via config.rtc (No global window required)
+  console.log("\nTEST 19: Node.js config.rtc Injection Without globalThis.window");
+  let rtcConstructed = false;
+  let rtcDispatchedOffer = false;
+  class FakeRtcPc {
+    constructor() {
+      rtcConstructed = true;
+      this.signalingState = "stable";
+      this.iceConnectionState = "new";
+      this.connectionState = "new";
+      this.localDescription = null;
+      this.remoteDescription = null;
+    }
+    createDataChannel() {
+      return { readyState: "connecting", bufferedAmountLowThreshold: 0, onopen: null, onclose: null, onmessage: null, onbufferedamountlow: null, close() {} };
+    }
+    async createOffer() { return { type: "offer", sdp: "v=0-node-rtc" }; }
+    async setLocalDescription(desc) { this.localDescription = desc; }
+    async setRemoteDescription(desc) { this.remoteDescription = desc; }
+    async addIceCandidate() {}
+    close() {}
+  }
+  const nodeMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    rtc: { RTCPeerConnection: FakeRtcPc },
+    signalDispatcher: (_to, type) => {
+      if (type === "offer") rtcDispatchedOffer = true;
+    },
+  });
+  await nodeMesh.connect();
+  nodeMesh.disconnect();
+  assert(rtcConstructed && rtcDispatchedOffer, "RealSafeMesh.connect() works in Node.js via config.rtc with zero window global");
+
+  let missingRtcThrew = false;
+  try {
+    const noRtcMesh = new RealSafeMesh({ peerId: "alice", targetPeerId: "bob", signalDispatcher: () => {} });
+    await noRtcMesh.connect();
+  } catch (err) {
+    missingRtcThrew = String(err?.message || "").includes("config.rtc");
+  }
+  assert(missingRtcThrew, "RealSafeMesh.connect() throws actionable config.rtc error when RTCPeerConnection is missing");
+
   console.log("\n=================================================");
   console.log(` Results: ${passedCount} PASSED, ${failedCount} FAILED`);
   console.log("=================================================");
