@@ -206,13 +206,18 @@ export class RealSafeCloudSignal {
 
       const data = await res.json().catch(() => ({} as any));
       if (!res.ok) {
-        this.consecutiveFailures++;
         const err = new RealSafeCloudError(
           data?.error || `RealSafe Cloud poll failed (${res.status})`,
           res.status,
           data?.code || "CLOUD_POLL_ERROR"
         );
         this.onError?.(err);
+        if (res.status === 401 || res.status === 403) {
+          // Stop retrying permanently on invalid or revoked credentials.
+          this.isRunning = false;
+          return [];
+        }
+        this.consecutiveFailures++;
         nextDelay = Math.min(15_000, this.pollIntervalMs * Math.pow(2, Math.min(this.consecutiveFailures, 4)));
         return [];
       }

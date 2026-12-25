@@ -1,6 +1,6 @@
 {
   "name": "@realsafe/sdk",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Zero-dependency TypeScript WebRTC mesh & W3C WebCrypto (ECDH P-256 + AES-256-GCM) E2EE SDK for P2P chat, chunked file transfer, and HD media with zero origin storage.",
   "type": "module",
   "main": "dist/index.js",

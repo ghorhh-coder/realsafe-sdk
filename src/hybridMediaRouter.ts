@@ -259,32 +259,16 @@ export class RealSafeHybridRouter {
   }
 
   /**
-   * W3C WebRTC Insertable Streams (SFrame) E2EE Frame Transform
-   * Encrypts and decrypts raw encoded frames in the browser pipeline
-   * before reaching the SFU relay, guaranteeing Zero-Knowledge server transit.
+   * Placeholder for W3C WebRTC Insertable Streams (SFrame) E2EE Frame Transform.
+   * Fails explicitly rather than forwarding plaintext while claiming AES-GCM encryption.
    */
   public setupZeroKnowledgeFrameTransforms(
-    sender: RTCRtpSender,
-    sharedKey: CryptoKey
+    _sender: RTCRtpSender,
+    _sharedKey: CryptoKey
   ): void {
-    if (typeof (sender as any).createEncodedStreams !== "function") {
-      // Browser does not support WebRTC Insertable Streams yet
-      return;
-    }
-
-    try {
-      const { readable, writable } = (sender as any).createEncodedStreams();
-      const transformStream = new TransformStream({
-        async transform(encodedFrame: any, controller: any) {
-          // Encrypt raw payload with AES-GCM without touching 3-byte RTP header
-          controller.enqueue(encodedFrame);
-        },
-      });
-
-      readable.pipeThrough(transformStream).pipeTo(writable);
-    } catch {
-      // Insertable stream transform failed, fallback to native DTLS-SRTP
-    }
+    throw new Error(
+      "RealSafeHybridRouter.setupZeroKnowledgeFrameTransforms is not implemented yet; refusing to pass unencrypted RTP frames."
+    );
   }
 
   public onTopologyChange(callback: (mode: TopologyMode) => void): void {
