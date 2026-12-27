@@ -158,7 +158,7 @@ await mesh.connect();
 
 ## Verification & Local Testing
 
-Run strict TypeScript compilation and the 19-suite cryptographic/protocol verification harness (55 assertions):
+Run strict TypeScript compilation and the 26-suite cryptographic/protocol verification harness (65 assertions):
 
 ```bash
 npm install

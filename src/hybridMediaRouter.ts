@@ -135,6 +135,9 @@ export class RealSafeHybridRouter {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (!AudioCtx) return;
 
+      if (this.audioContext && this.audioContext.state !== "closed") {
+        this.audioContext.close().catch(() => {});
+      }
       this.audioContext = new AudioCtx();
       this.audioAnalyser = this.audioContext.createAnalyser();
       this.audioAnalyser.fftSize = 256;
