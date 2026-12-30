@@ -854,6 +854,63 @@ async function runTests() {
     await new Promise((resolve) => authSrv.close(resolve));
   }
 
+  // 27. Zero-byte file transfer edge case (must deliver cleanly, not be dropped)
+  console.log("\nTEST 27: Zero-Byte File Transfer Roundtrip");
+  const zeroReceived = [];
+  const zeroErrors = [];
+  const zeroHash = Buffer.from(await subtle.digest("SHA-256", new Uint8Array(0))).toString("hex");
+  const zeroMesh = new RealSafeMesh({
+    peerId: "alice",
+    targetPeerId: "bob",
+    signalDispatcher: () => {},
+    onError: (e) => zeroErrors.push(e.message),
+    onFileReceived: (f, m) => zeroReceived.push({ f, m }),
+  });
+  const zeroDc = {
+    readyState: "open",
+    binaryType: "blob",
+    bufferedAmountLowThreshold: 0,
+    onbufferedamountlow: null,
+    onopen: null,
+    onclose: null,
+    onmessage: null,
+    send: () => {},
+    close: () => {},
+  };
+  zeroMesh.setupDataChannel(zeroDc);
+  await zeroDc.onmessage({
+    data: JSON.stringify({
+      id: "zero-start-1",
+      sequenceNumber: 1,
+      nonce: "nz1",
+      type: "FILE_START",
+      payload: {
+        fileId: "f-zero",
+        fileName: "empty.txt",
+        fileSize: 0,
+        mimeType: "text/plain",
+        totalChunks: 0,
+        checksumSha256: zeroHash,
+      },
+      timestamp: Date.now(),
+    }),
+  });
+  await zeroDc.onmessage({
+    data: JSON.stringify({
+      id: "zero-end-1",
+      sequenceNumber: 2,
+      nonce: "nz2",
+      type: "FILE_END",
+      payload: { fileId: "f-zero" },
+      timestamp: Date.now(),
+    }),
+  });
+  zeroMesh.disconnect();
+  assert(
+    zeroErrors.length === 0 && zeroReceived.length === 1 && zeroReceived[0].m.fileSize === 0,
+    "0-byte file transfer accepted, SHA-256 verified, and delivered without error"
+  );
+
   console.log("\n=================================================");
   console.log(` Results: ${passedCount} PASSED, ${failedCount} FAILED`);
   console.log("=================================================");
