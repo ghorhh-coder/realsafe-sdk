@@ -611,12 +611,13 @@ export class RealSafeMesh {
         if (msg.type === "FILE_START") {
           const meta: FileTransferMetadata = msg.payload;
           const limits = this.getTierLimits();
+          const isValidZeroByte = meta && meta.fileSize === 0 && meta.totalChunks === 0;
           if (
             !meta ||
             typeof meta.fileId !== "string" ||
             typeof meta.totalChunks !== "number" ||
             !Number.isInteger(meta.totalChunks) ||
-            meta.totalChunks < 1 ||
+            (!isValidZeroByte && meta.totalChunks < 1) ||
             meta.totalChunks > this.maxFileChunks ||
             typeof meta.fileSize !== "number" ||
             meta.fileSize < 0 ||
