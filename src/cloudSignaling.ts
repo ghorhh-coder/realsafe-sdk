@@ -4,7 +4,7 @@
  * Connects @realsafe/sdk directly to RealSafe Cloud (/api/signal) using a
  * developer's rs_live_... / rs_test_... API key.
  * - Zero third-party dependencies (uses native fetch + AbortController)
- * - Adaptive polling (650ms while connecting, 2000ms once connected)
+ * - Adaptive polling (650ms while connecting, 30s once connected)
  * - Same-ms timestamp overlap protection + bounded signal ID deduplication
  * - Automatic 429 Retry-After / exponential backoff & clean unmount disposal
  */
@@ -83,7 +83,7 @@ export class RealSafeCloudSignal {
     this.peerId = config.peerId.trim();
     this.endpoint = (config.endpoint || DEFAULT_CLOUD_ENDPOINT).replace(/\/+$/, "");
     this.pollIntervalMs = Math.max(250, config.pollIntervalMs ?? 650);
-    this.connectedPollIntervalMs = Math.max(500, config.connectedPollIntervalMs ?? 2000);
+    this.connectedPollIntervalMs = Math.max(500, config.connectedPollIntervalMs ?? 30_000);
 
     const resolvedFetch = config.fetchImpl || (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
     if (!resolvedFetch) {
@@ -96,7 +96,12 @@ export class RealSafeCloudSignal {
   }
 
   public setConnected(connected: boolean): void {
+    const changed = this.isConnected !== connected;
     this.isConnected = connected;
+    if (changed && this.isRunning && !this.activeAbort) {
+      // Immediately back off to 30s on connect, or poll right away on disconnect for fast recovery.
+      this.scheduleNextPoll(connected ? this.connectedPollIntervalMs : 0);
+    }
   }
 
   public async send(
